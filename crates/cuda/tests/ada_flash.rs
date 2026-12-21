@@ -59,6 +59,8 @@ fn ada_long_flash_selection() -> Result<()> {
     // This integration test has a dedicated process. The backend reads
     // the Flash overrides at open time, before any command is recorded.
     env::set_var("IRO_CUDA_SM89", "1");
+    env::remove_var("IRO_CUDA_SM89_RF");
+    env::remove_var("IRO_CUDA_RF");
     env::set_var("IRO_CUDA_GRAPHS", "1");
     env::set_var("IRO_CUDA_FLASH", "0");
     env::remove_var("IRO_CUDA_SM89_LONG_FLASH");
@@ -70,6 +72,10 @@ fn ada_long_flash_selection() -> Result<()> {
         env::remove_var("IRO_CUDA_FLASH");
         env::set_var("IRO_CUDA_SM89_LONG_FLASH", mode);
         let mut selected = iro_cuda::open(0)?;
+        env::remove_var("IRO_CUDA_SM89_LONG_FLASH");
+        env::set_var("IRO_CUDA_SM89_RF", "1");
+        let mut reference = iro_cuda::open(0)?;
+        env::remove_var("IRO_CUDA_SM89_RF");
         for (rows, keys, heads, window, bf16, eligible) in [
             (1500, 1624, 20, 0, true, true),
             (1024, 1024, 20, 0, true, true),
@@ -85,6 +91,15 @@ fn ada_long_flash_selection() -> Result<()> {
                 window,
             };
             let baseline = run(&mut *original, op, bf16, false)?;
+            if mode == "k8" && bf16 && heads == 20 && window == 0 {
+                let expected = run(&mut *global, op, true, false)?;
+                for replay in [false, true] {
+                    ensure!(
+                        run(&mut *reference, op, true, replay)? == expected,
+                        "SM89 reference K8 {op:?} replay={replay}"
+                    );
+                }
+            }
             let expected = if eligible {
                 let flash = run(&mut *global, op, bf16, false)?;
                 ensure!(flash != baseline, "inconclusive Flash input {op:?}");
