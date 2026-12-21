@@ -177,6 +177,7 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         "layer768",
         "rope",
         "softmax",
+        "softmax_cached",
         "im2col",
         "col2im",
         "conv7_input",
@@ -229,7 +230,22 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         }
     }
     let sm120 = (major, minor) == (12, 0);
-    let mut reference = sm120 && std::env::var("IRO_CUDA_RF").as_deref() != Ok("0");
+    // Ada keeps the existing SGEMM attention, time schedule and GEMM
+    // rounding by default. The reference schedule is a separate opt-in.
+    let ada = (major, minor) == (8, 9) && std::env::var("IRO_CUDA_SM89").as_deref() != Ok("0");
+    let tuned = ada
+        && ctx
+            .name()
+            .is_ok_and(|name| name == "NVIDIA GeForce RTX 4080 SUPER")
+        && lt::ada_version_matches();
+    let ada_lt = match std::env::var("IRO_CUDA_SM89_LT").as_deref() {
+        Ok("1") if ada => Some(lt::AdaProjection::open(false)?),
+        Err(_) if tuned => lt::AdaProjection::open(true).ok(),
+        _ => None,
+    };
+    let ada_rf = std::env::var("IRO_CUDA_SM89_RF");
+    let mut reference = (sm120 || ada && matches!(ada_rf.as_deref(), Ok("1" | "plain")))
+        && std::env::var("IRO_CUDA_RF").as_deref() != Ok("0");
     let configured = std::env::var("IRO_CUDA_GEMM");
     let mut gemm = configured
         .as_deref()
@@ -237,7 +253,11 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         .or_else(|| reference.then_some("bf16text"));
     let velocity = match gemm {
         Some(mode @ ("bf16lt" | "bf16ref" | "bf16dit" | "bf16text")) => {
-            match lt::Velocity::new(sm120 && mode != "bf16lt", mode) {
+            match lt::Velocity::new(
+                (sm120 || reference) && mode != "bf16lt",
+                mode,
+                ada && reference,
+            ) {
                 Ok(lt) => Some(lt),
                 Err(err) if configured.is_err() => {
                     // Installing the optional dispatch as the default must
@@ -252,6 +272,7 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         }
         _ => None,
     };
+    let packed_rf = sm120 || ada && reference && ada_rf.as_deref() == Ok("1");
     let flash = std::env::var("IRO_CUDA_FLASH");
     Ok(Box::new(Cuda {
         profile: Profile::open(&stream),
@@ -262,16 +283,20 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         free: Vec::new(),
         scratch: None,
         silu: None,
-        fused_swiglu: sm120
+        fused_swiglu: packed_rf
             && reference
             && std::env::var("IRO_CUDA_FUSED_SWIGLU").as_deref() != Ok("0"),
-        short_qkv: sm120 && reference && std::env::var("IRO_CUDA_SHORT_QKV").as_deref() != Ok("0"),
-        shared_qkv: sm120
+        short_qkv: packed_rf
+            && reference
+            && std::env::var("IRO_CUDA_SHORT_QKV").as_deref() != Ok("0"),
+        shared_qkv: packed_rf
             && reference
             && std::env::var("IRO_CUDA_SHARED_QKV").as_deref() != Ok("0"),
         prefix_k8: std::env::var("IRO_CUDA_PREFIX_K8").as_deref() != Ok("0"),
-        long_gemm: sm120 && reference && std::env::var("IRO_CUDA_LONG_GEMM").as_deref() != Ok("0"),
-        short_swiglu: sm120
+        long_gemm: packed_rf
+            && reference
+            && std::env::var("IRO_CUDA_LONG_GEMM").as_deref() != Ok("0"),
+        short_swiglu: packed_rf
             && reference
             && std::env::var("IRO_CUDA_SHORT_SWIGLU").as_deref() != Ok("0"),
         packed: None,
@@ -281,6 +306,7 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
             Some("bf16out" | "bf16bias" | "bf16lt" | "bf16ref" | "bf16dit" | "bf16text")
         ),
         velocity,
+        ada_lt,
         encoder: if sm120 && std::env::var("IRO_CUDA_ENCODER_LT").as_deref() == Ok("1") {
             match lt::Encoder::open() {
                 Ok(handle) => Some(handle),
@@ -299,6 +325,7 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         legacy_gelu: std::env::var("IRO_CUDA_GELU").map_or(reference, |v| v == "legacy"),
         sm80: major >= 8,
         sm120,
+        packed_rf,
         decoder_fp16: false,
         decoder_tf32: DecoderTf32::Off,
         default_tf32: DecoderTf32::All,
@@ -309,10 +336,19 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         mixed: false,
         fp16: major < 8,
         reference_flash: reference && flash.is_err(),
-        head_kv: sm120 && std::env::var("IRO_CUDA_HEAD_KV").as_deref() != Ok("0"),
-        thin_adaln: sm120 && std::env::var("IRO_CUDA_THIN_ADALN").as_deref() != Ok("0"),
-        fuse_residual: sm120 && std::env::var("IRO_CUDA_FUSE_RESIDUAL").as_deref() != Ok("0"),
-        short_matrix: sm120 && std::env::var("IRO_CUDA_SHORT_MATRIX").as_deref() != Ok("0"),
+        ada_long_flash: if ada && flash.is_err() {
+            match std::env::var("IRO_CUDA_SM89_LONG_FLASH").as_deref() {
+                Ok("k8") => Some("flash64_k8"),
+                Ok("efficient") => Some("flash64_efficient"),
+                _ => None,
+            }
+        } else {
+            None
+        },
+        head_kv: packed_rf && std::env::var("IRO_CUDA_HEAD_KV").as_deref() != Ok("0"),
+        thin_adaln: (sm120 || ada) && std::env::var("IRO_CUDA_THIN_ADALN").as_deref() != Ok("0"),
+        fuse_residual: packed_rf && std::env::var("IRO_CUDA_FUSE_RESIDUAL").as_deref() != Ok("0"),
+        short_matrix: packed_rf && std::env::var("IRO_CUDA_SHORT_MATRIX").as_deref() != Ok("0"),
         gate_kernel: match std::env::var("IRO_CUDA_PREFETCH").as_deref() {
             Ok("2") => Some("matrix_k8"),
             Ok("1") => Some("prefetch_k8"),
@@ -334,12 +370,38 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         recording: None,
         graph: None,
         enable_graphs: std::env::var("IRO_CUDA_GRAPHS").as_deref() != Ok("0"),
+        ada_first_capture: ada && std::env::var("IRO_CUDA_FIRST_CAPTURE").as_deref() != Ok("0"),
+        cached_softmax: ada && std::env::var("IRO_CUDA_CACHED_SOFTMAX").as_deref() != Ok("0"),
+        ada_tile: if ada {
+            std::env::var("IRO_CUDA_SM89_TILE")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(if tuned { 384 } else { 0 })
+        } else {
+            0
+        },
         fold_rounds: std::env::var("IRO_CUDA_FUSE_ROUND").as_deref() != Ok("0"),
-        fuse_adaln: std::env::var("IRO_CUDA_ADALN").map_or(
-            reference && (flash.is_err() || flash.as_deref() == Ok("k8")),
-            |v| v == "1",
-        ),
+        fuse_adaln: (sm120 || ada)
+            && std::env::var("IRO_CUDA_ADALN").map_or(
+                ada || reference && (flash.is_err() || flash.as_deref() == Ok("k8")),
+                |v| v == "1",
+            ),
     }))
+}
+
+fn use_cached_softmax(enabled: bool, keys: usize, window: usize) -> bool {
+    enabled && window == 0 && keys <= 2048
+}
+
+#[test]
+fn cached_softmax_respects_capacity_and_local_mask() {
+    for keys in [1, 256, 257, 1024, 1624, 2048] {
+        assert!(use_cached_softmax(true, keys, 0));
+        assert!(!use_cached_softmax(false, keys, 0));
+        assert!(!use_cached_softmax(true, keys, 1));
+        assert!(!use_cached_softmax(true, keys, 64));
+    }
+    assert!(!use_cached_softmax(true, 2049, 0));
 }
 
 type Command = (Op, Id, Id, Id, Id);
@@ -814,12 +876,17 @@ struct Cuda {
     // this first. Never retain a graph if its storage can be released.
     graph: Option<CudaGraph>,
     velocity: Option<lt::Velocity>,
+    ada_lt: Option<lt::AdaProjection>,
+    ada_long_flash: Option<&'static str>,
     encoder: Option<lt::Encoder>,
     half_lt: Option<lt::Decoder>,
     tf32_lt: Option<lt::Decoder>,
     profile: Option<Box<Profile>>,
     recording: Option<Recording>,
     enable_graphs: bool,
+    ada_first_capture: bool,
+    cached_softmax: bool,
+    ada_tile: usize,
     fold_rounds: bool,
     fuse_adaln: bool,
     stream: Arc<CudaStream>,
@@ -853,6 +920,7 @@ struct Cuda {
     legacy_gelu: bool,
     sm80: bool,
     sm120: bool,
+    packed_rf: bool,
     decoder_fp16: bool,
     decoder_tf32: DecoderTf32,
     default_tf32: DecoderTf32,
@@ -944,7 +1012,7 @@ impl Cuda {
     }
 
     fn supports_joint_k8(&self) -> bool {
-        self.sm120
+        self.packed_rf
             && self.mixed
             && !self.fp16
             && (self.reference_flash || self.flash == Some("flash64_k8"))
@@ -1895,6 +1963,15 @@ impl Cuda {
         if let Some(name) = self
             .flash
             .or_else(|| (self.reference_flash && !self.fp16).then_some("flash64_k8"))
+            .or_else(|| {
+                self.ada_long_flash.filter(|_| {
+                    !self.fp16
+                        && heads == 20
+                        && window == 0
+                        && (1024..=1500).contains(&rows)
+                        && (rows..=2048).contains(&keys)
+                })
+            })
             .filter(|_| self.mixed && self.sm80 && heads <= 65535)
         {
             let name = if self.fp16 { "flash64_half" } else { name };
@@ -1924,6 +2001,20 @@ impl Cuda {
         // Keep all keys for each query. Only tile the independent query axis.
         let d = (heads * 64) as i32;
         let tile = ((64 << 20) / (4 * keys * heads)).clamp(1, rows);
+        // Bound the live score matrix for the 60 s DiT. At 1610 keys,
+        // 384 rows need 47.2 MiB, leaving room for other accesses in L2.
+        let tile = if self.ada_tile > 0
+            && self.mixed
+            && !self.fp16
+            && heads == 20
+            && window == 0
+            && rows == 1500
+            && (rows..=2048).contains(&keys)
+        {
+            tile.min(self.ada_tile)
+        } else {
+            tile
+        };
         self.packed = None;
         let p = self.workspace(size(&[keys, heads, tile])? * 4)?;
         for start in (0..rows).step_by(tile) {
@@ -1952,16 +2043,20 @@ impl Cuda {
                     heads as i32,
                 )?;
             });
-            launch!(
-                self,
-                "softmax",
-                m * heads * 256,
-                p,
-                m as u32,
-                keys as u32,
-                start as u32,
-                window as u32
-            );
+            if use_cached_softmax(self.cached_softmax, keys, window) {
+                launch!(self, "softmax_cached", m * heads * 256, p, keys as u32);
+            } else {
+                launch!(
+                    self,
+                    "softmax",
+                    m * heads * 256,
+                    p,
+                    m as u32,
+                    keys as u32,
+                    start as u32,
+                    window as u32
+                );
+            }
             measure!(self, "pv", Call::Blas, unsafe {
                 cublas::result::sgemm_strided_batched(
                     *self.blas.handle(),
@@ -2264,14 +2359,14 @@ impl Backend for Cuda {
         true
     }
     fn prefer_packed_mlp(&self) -> bool {
-        self.sm120
+        self.packed_rf
             && self.mixed
             && !self.fp16
             && self.bf16_output
             && std::env::var("IRO_CUDA_MLP").map_or(self.reference, |v| v == "1")
     }
     fn packed_mlp(&mut self, out: Id, x: Id, weights: [Id; 3], rows: usize) -> Result<bool> {
-        if !(self.sm120
+        if !(self.packed_rf
             && self.mixed
             && !self.fp16
             && self.bf16_output
@@ -2294,7 +2389,7 @@ impl Backend for Cuda {
         Ok(true)
     }
     fn prefer_packed_adaln(&self) -> bool {
-        self.sm120 && self.mixed && !self.fp16 && self.fuse_adaln
+        self.mixed && !self.fp16 && self.fuse_adaln
     }
     fn packed_adaln(
         &mut self,
@@ -2585,7 +2680,7 @@ impl Backend for Cuda {
         self.graph = None;
     }
     fn prefer_first_step_capture(&self) -> bool {
-        self.enable_graphs && self.reference_schedule()
+        self.enable_graphs && self.mixed && !self.fp16 && (self.reference || self.ada_first_capture)
     }
     fn graph_begin(&mut self) {
         self.packed = None;
@@ -2959,6 +3054,18 @@ impl Cuda {
                 } else {
                     ("gemm_ex", CUBLAS_COMPUTE_32F)
                 };
+                let mut ada_product = false;
+                if let Some(lt) = self.ada_lt.as_mut().filter(|lt| {
+                    bf16 && self.mixed
+                        && !self.fp16
+                        && !direct
+                        && bias == 0
+                        && lt.accepts([m, n, k])
+                }) {
+                    measure!(self, "ada_lt_attempt", Call::Blas, unsafe {
+                        ada_product = lt.run(&self.stream, [m, n, k], w, x, dst)?;
+                    });
+                }
                 if half_product {
                     self.packed = None;
                     let count = n * k;
@@ -3006,7 +3113,7 @@ impl Cuda {
                     measure!(self, "gemm_tf32_lt", Call::Blas, unsafe {
                         lt.run(&self.stream, [m, n, k, n], w, x, dst)?;
                     });
-                } else {
+                } else if !ada_product {
                     measure!(self, kernel, Call::Blas, unsafe {
                         cublas::result::gemm_ex(
                             *self.blas.handle(),
@@ -3399,4 +3506,65 @@ impl Cuda {
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires CUDA SM89 and NVRTC"]
+fn cached_softmax_bits() -> Result<()> {
+    let ctx = CudaContext::new(0)?;
+    if ctx.compute_capability()? != (8, 9) {
+        return Ok(());
+    }
+    let stream = ctx.new_stream()?;
+    let module = ctx.load_module(nvrtc::compile_ptx_with_opts(
+        include_str!("../kernels/ops.cu"),
+        nvrtc::CompileOptions {
+            arch: Some("compute_80"),
+            fmad: Some(false),
+            ..Default::default()
+        },
+    )?)?;
+    let original = module.load_function("softmax")?;
+    let cached = module.load_function("softmax_cached")?;
+    let rows = 17u32;
+    let config = LaunchConfig {
+        grid_dim: (rows, 1, 1),
+        block_dim: (256, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    let mut seed = 89u32;
+    for keys in [
+        1u32, 31, 32, 33, 255, 256, 257, 512, 513, 1024, 1025, 1514, 1610, 1624, 2048,
+    ] {
+        let input: Vec<_> = (0..rows * keys)
+            .map(|i| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let scale = if i < keys { 0. } else { 1.0e-8 };
+                (seed as i32 as f32 * scale).to_bits()
+            })
+            .collect();
+        let mut expected = stream.clone_htod(&input)?;
+        let mut actual = stream.clone_htod(&input)?;
+        unsafe {
+            stream
+                .launch_builder(&original)
+                .arg(&mut expected)
+                .arg(&rows)
+                .arg(&keys)
+                .arg(&0u32)
+                .arg(&0u32)
+                .launch(config)?;
+            stream
+                .launch_builder(&cached)
+                .arg(&mut actual)
+                .arg(&keys)
+                .launch(config)?;
+        }
+        ensure!(
+            stream.clone_dtoh(&expected)? == stream.clone_dtoh(&actual)?,
+            "softmax bits differ at {keys} keys"
+        );
+    }
+    Ok(())
 }

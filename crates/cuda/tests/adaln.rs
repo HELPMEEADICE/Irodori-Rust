@@ -5,7 +5,7 @@ use iro_gpu::{Backend, Op};
 const D: usize = 1280;
 
 #[test]
-#[ignore = "requires CUDA SM120"]
+#[ignore = "requires CUDA SM89 or SM120"]
 fn packed_adaln() -> Result<()> {
     std::env::set_var("IRO_CUDA_ADALN", "1");
     let mut backend = iro_cuda::open(0)?;
@@ -21,7 +21,15 @@ fn packed_adaln() -> Result<()> {
         })
         .collect::<Vec<_>>();
     g.upload(table, &values[..72 * D * 4])?;
-    for (rows, index) in [(1, 0), (53, 3), (177, 51), (1500, 60), (3000, 69)] {
+    for (rows, index) in [
+        (1, 0),
+        (53, 3),
+        (177, 51),
+        (384, 54),
+        (385, 57),
+        (1500, 60),
+        (3000, 69),
+    ] {
         let bytes = rows * D * 4;
         let x = g.alloc(bytes)?;
         let tmp = g.alloc(bytes)?;

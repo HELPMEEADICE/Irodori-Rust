@@ -338,3 +338,52 @@ RTX 5080 Laptop，驱动 621.47。7d53da1 与 f311da1 两个固定的 Vulkan 单
 在 08b097f 使用 build.ps1 同时构建程序与监视器，双端和 Vulkan 单端均通过 x64 依赖检查。单端程序 SHA256 为 `E9725210C1D07B55B3645662E9994D52290B4E6E457FE363FAC1C55DFECF2F63`。正式交叉计时固定使用 [rf21-checks.csv](benchmarks/rf21-checks.csv) 的两个独立构建，未中途替换程序。另用包内程序复核 13 组 RF11 双哈希及 10 组长度切换，输出一致，切换报告与原表逐字节相同。
 
 只保留 Windows 系统路径的实卡合成通过，短句 WAV 与前述 Golden 测试中的 Vulkan 回放相同。API 16 项任务、WebSocket 完成、空闲、取消和超长消息、15 项扩展用例、服务及 IPC 退出均通过。ZIP 为 8255340 字节，84 个文件均已读回核对 SHA256、文件清单与 CRC，不含模型、声音样本或生成音频。归档 SHA256 为 `4F9168295C6E70FCED56223FF44B223AAAB8E41DB81A78E05A815A57046DCE08`。
+
+## SM89 首轮 CUDA 保序优化
+
+RTX 4080 SUPER，驱动 621.14，Windows x64，基线 88d95e6，优化实现 27dc11e。两版都用 NVRTC 13.3.33 构建并嵌入 PTX，使用同一组 cuBLAS 13 DLL。主模型 BF16，40 步，48 kHz，6144 MiB。
+
+- 运行 check-long.ps1 时指定 `-ExpectedAuto tf32`。使用 long.txt、60 秒、seed 42、外部噪声和同一段短句 Golden WAV 作为参考。该参考只用于本轮同机对照。两版均为 codec_math=tf32、decoder_tf32_scope=all。逐次比较 1312 条有序摘要，覆盖 588 个不同名称，所有摘要及最终文件一致。追踪与生产回放的 FP32 和 WAV 也逐位相同。追踪中的应用调度数从 33278 降至 31358，不代表 GPU 内核数。
+- 长句追踪使用初版候选程序，随后将相同分支条件提取为函数并补测试。正式性能与[连续请求回放](benchmarks/sm89-replay.csv)使用重建程序。每种模式从 seed 42 起依次执行 1、2、3、4、5、6、10、11、1、5 秒，跨过 256 行的录图门槛。自动 tf32/all、显式 fp32/off 共 20 组 FP32 和 WAV 双哈希均与各自基线一致。
+- 单独运行 cached_softmax_bits，在实卡逐位比较 15 种键长（1 至 2048），包括 256、512、1024 的分段边界和 1514、1610、1624。另有调度测试检查局部窗口、超过容量及关闭优化时保留旧路径。
+
+|项目|SHA256|
+|---|---|
+|基线程序|6b67bddb309a885f30edd68e25eb2faae4ada72e2a85a21746584f59206a078b|
+|逐层候选程序|e8d75e9438efd205e8bda5d2b552aa23b8691c236d7848c7470daae996f3d6bd|
+|计时及连续回放候选程序|e9517cb321d1b0392b6a274c13c1ddb6195e4bcb263a285c6e43548c67a145a0|
+|参考音频|19012c44d6e17d449ff37c43685fe995f1e2297507e347d25c347018ac5ab9a7|
+|外部噪声|0ee9cad7d3cbad7bc9223cae8fc2644cd9b064cc93b0186cc2277f8b6ea5d960|
+|长句 FP32|e131e7e648ba926dc3da4c29b4f06d029870f24e456850c394ba68fd9e09e7ff|
+|长句 WAV|7c661964d7a8482c0fc029050287c1962099be4e4393afe45c07750c1a2ae049|
+
+### SM89 接缝及本地包
+
+CUDA 单端 GPU 测试通过，包含 AdaLN 的 384、385 行以及即时执行和录图对照。FP32、BF16 两种主模型各测 10 个长度，分别使用严格解码和 TF32 共 40 组。严格 fp32/off 的整段和接缝最大绝对误差分别为 5.07e-6、5.97e-7。TF32 在 FP32 主模型使用 late，BF16 主模型使用 all，整段和接缝最大绝对误差分别为 1.20e-7、5.97e-8，均通过原阈值。
+
+本地 CUDA 单端包使用相邻程序的 cuBLAS 13 DLL 和临时 NVRTC 13.3.33 构建，已通过 x64 依赖检查、纯系统 PATH 合成、16 个 API 任务、WebSocket 完成、空闲、取消、超长消息及 IPC 退出检查。试听 2 秒日语问候，发音清楚，无明显爆音。未做整套主观音质评测或发布 ZIP。
+
+另用 check-reuse.ps1 默认时长序列在 CUDA 上显式开关跨请求回收，21 次请求累计淘汰 482 个缓冲区，全部 FP32 和 WAV 摘要一致。见[回收记录](benchmarks/sm89-reuse.csv)。未改变 SM89 默认回收策略。
+
+## SM89 长句第二轮（948a025）
+
+RTX 4080 SUPER、驱动 621.14，原版 b47f7a3。long.txt，无参考，外部 60 秒噪声（SHA256 与首轮相同），seed 42，BF16、tf32/all，40 步、48 kHz。设置 IRO_TRACE_HASHES=1，使用 IRO_TRACE_FILTER 保留采样输入、12 层注意力与块、全部速度和步进、最终潜变量。未展开记录解码中间层。通过 [compare_ada.py](tools/golden/compare_ada.py) 的 --sampling-only 模式核验两份 trace 及同级 trace.log，见[指标摘录](benchmarks/sm89-long-numerics.csv)。
+
+- f379852 的两种长句 Flash 候选分别有 173/185 次张量写入变化，69/187 份文件超限。首层 attn_y_0 相对 L2 约 0.00102，step_40 达 0.33197，WAV 余弦 0.84094，低于 0.995。在线归一化和 BF16 概率舍入无法保证与原 FP32 分数路径相同。两者在这个输入上 WAV 摘要相同。均未默认启用。
+- 同一实验程序启用 Lt 下标 0 时输出逐位一致。最终默认程序与首轮比较，185 次写入、187 份落盘文件（含 FP32 音频和 WAV）均逐位一致。[10 组生产回放](benchmarks/sm89-long-replay.csv)包含带参考与无参考的 long、严格 fp32/off 的 long 和混合时长。逐组核验种子、精度、步数、样本数及两个音频摘要。无参考 long 的生产摘要与上述追踪相同。
+- 另对照已有 Python BF16 long Golden，噪声逐字节相同。首轮与最终默认版相对该 Golden 的 WAV 余弦均为 0.84437，Flash 为 0.75632。原 SM89 采样路径已偏离该 Python 参考，默认优化延续原输出，本轮没有解决跨实现一致性。
+
+续写设定总时长 60 秒，短句参考占用前缀 25 帧。直接传入 1500 帧噪声会被长度检查拒绝。两版改用 seed 42 生成 1475 帧噪声，核验噪声、潜变量及输出 WAV 相同。三句自动时长输入「こんにちは。今日はいい天気ですね。明日も晴れるといいですね。」预测 144 帧，两版时长张量及 WAV 一致。CUDA 单端 GPU 测试和严格解码接缝通过。check-reuse.ps1 的 21 组回收对照累计淘汰 482 个缓冲区，生成的 CSV 与[首轮记录](benchmarks/sm89-reuse.csv)逐字节一致。
+
+CUDA 单端本地包通过 x64 依赖检查、干净 PATH 合成、16 项 API 任务、WebSocket 和 IPC 退出检查。抽听 60 秒最终版第 25–30 秒，日语清楚，未听到明显爆音。未进行完整主观评价。
+
+## SM89 参考采样与同卡 Python 对照（6761bf3）
+
+固定 benchmarks/long.txt、种子 42、外部 noise.f32（SHA256 为 0ee9cad7d3cbad7bc9223cae8fc2644cd9b064cc93b0186cc2277f8b6ea5d960）、无参考音频、60 秒、40 步、48 kHz、BF16。RTX 4080 SUPER 运行 PyTorch 2.10.0+cu128，关闭 TF32。Python 源为上游 149d17f3 和 DACVAE 414c2078，原权重只读。因缺少 TorchCodec，测试进程触发参考项目的 soundfile 后备读写。历史 SM120 数据来自已有 Golden 和同输入的 phase2/kv 追踪，未在本轮重新运行 SM120。
+
+- 直接迁移参考调度后，与本机 Python 的首层文本注意力和 GeGLU 输出逐位一致，首层 MLP 下投影有 30668 个差异。probe_text.py 的 1–256 行扫描显示 97–128 行在此卡使用算法 6、64×64、64×5、两段原地归约。按该计划执行后，文本探针的 304 个共有张量及 capture.py 的 163 个非音频检查点全部逐位一致。两组有重叠，涵盖 25 层文本编码、首步 12 个 DiT 块与注意力、40 个速度及 41 个状态。
+- tf32/all 的 WAV 余弦为 0.9999998924，最大绝对误差 0.00292969。显式 fp32/off 得到相同潜变量，WAV 最大误差 0.00003052。生产回放 1 次预热和 3 次测量的 FP32 与 WAV 哈希均与 tf32/all 追踪一致。回收开关对照 21 个请求，两种哈希通过，发生 182 次回收。接缝回归通过。
+- [逐层数据](benchmarks/sm89-rf-layers.csv) 中空列为该来源未捕获。对照历史 SM120 首层文本 QKV 有 21/253440 个差异，最终潜变量相对 L2 为 0.11510，最大误差 4.89844。tf32/all 对 SM120 Python WAV 余弦 0.96041，两个平台的 Python WAV 直接对比为 0.96040。跨平台仍未通过原门槛。该结果只证明此卡及上述输入下的采样对齐。
+- 使用带参考的历史 rf20 追踪单独回放 12 层 Q/K/V，K8 对 SM120 的 23040000 个 BF16 输出有 21755 个不同，对同输入的本机 PyTorch Efficient SDPA 则为零。仅测试用的 26 位共享指数累加模型仍有 400 个差异，不能作为精确模拟器，未进入运行时。
+
+复核时用 `python -B tools/golden/check_ada_long.py <本机Golden> <完整追踪>` 检查 163 个文件及音频。在本机 Python 环境运行 `python -B tools/golden/ada_sdpa.py <无掩码RF追踪> <新目录>`，将环境变量 `IRO_CUDA_TEST_ADA_REPLAY` 指向新目录，执行 `cargo test --release --locked -p iro-cuda --test ada_replay -- --ignored --nocapture`。可另设 `IRO_CUDA_AUDIT_BITS=1` 输出两种累加模型诊断，断言始终针对实际 K8。直接使用历史 SM120 目录会暴露跨卡不一致。

@@ -448,6 +448,195 @@ impl Encoder {
     }
 }
 
+pub fn ada_version_matches() -> bool {
+    unsafe { is_culib_present() && cublasLtGetVersion() == 130501 }
+}
+
+/// SM89 long DiT projections. Unlike Velocity, keep FP32 output until the
+/// original rounding kernel. No addresses or scratch are bound to a plan.
+pub struct AdaProjection {
+    tuned: bool,
+    ranks: [Option<usize>; 3],
+    plans: std::collections::HashMap<[usize; 3], Option<Plan>>,
+    handle: Handle,
+}
+
+impl AdaProjection {
+    const LIMIT: usize = 8;
+
+    pub fn open(tuned: bool) -> Result<Self> {
+        ensure!(unsafe { is_culib_present() }, "cuBLASLt unavailable");
+        if tuned {
+            return Ok(Self {
+                tuned,
+                ranks: [Some(2), Some(3), None],
+                plans: Default::default(),
+                handle: Handle(lt::create_handle()?),
+            });
+        }
+        let rank = |name: &str, default: Option<usize>| -> Result<Option<usize>> {
+            let Ok(value) = std::env::var(name) else {
+                return Ok(default);
+            };
+            if value == "off" {
+                return Ok(None);
+            }
+            let i = value.parse::<usize>()?;
+            ensure!(i < Self::LIMIT, "invalid {name} rank");
+            Ok(Some(i))
+        };
+        let default = rank("IRO_CUDA_SM89_LT_RANK", Some(0))?;
+        Ok(Self {
+            tuned,
+            ranks: [
+                rank("IRO_CUDA_SM89_LT_SQUARE", default)?,
+                rank("IRO_CUDA_SM89_LT_UP", default)?,
+                rank("IRO_CUDA_SM89_LT_DOWN", default)?,
+            ],
+            plans: Default::default(),
+            handle: Handle(lt::create_handle()?),
+        })
+    }
+
+    fn prepare(&self, [rows, n, k]: [usize; 3], rank: usize) -> Result<Option<Plan>> {
+        use cudaDataType::{CUDA_R_16BF, CUDA_R_32F};
+        let layout = |ty, r: usize, c: usize| {
+            lt::create_matrix_layout(ty, r as u64, c as u64, r as i64).map(Layout)
+        };
+        let w = layout(CUDA_R_16BF, k, n)?;
+        let x = layout(CUDA_R_16BF, k, rows)?;
+        let y = layout(CUDA_R_32F, n, rows)?;
+        let desc = Desc(lt::create_matmul_desc(
+            cublasComputeType_t::CUBLAS_COMPUTE_32F,
+            CUDA_R_32F,
+        )?);
+        let op = cudarc::cublas::sys::cublasOperation_t::CUBLAS_OP_T;
+        // Default preference requires 256-byte alignment and zero workspace.
+        let pref = Pref(lt::create_matmul_pref()?);
+        let mut results = [std::mem::MaybeUninit::uninit(); Self::LIMIT];
+        let mut count = 0;
+        unsafe {
+            lt::set_matmul_desc_attribute(
+                desc.0,
+                cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_TRANSA,
+                from_ref(&op).cast(),
+                size_of_val(&op),
+            )?;
+            let status = cublasLtMatmulAlgoGetHeuristic(
+                self.handle.0,
+                desc.0,
+                w.0,
+                x.0,
+                y.0,
+                y.0,
+                pref.0,
+                Self::LIMIT as i32,
+                results.as_mut_ptr().cast(),
+                &mut count,
+            );
+            if status == cublasStatus_t::CUBLAS_STATUS_NOT_SUPPORTED {
+                return Ok(None);
+            }
+            status.result()?;
+            if count <= rank as i32 {
+                return Ok(None);
+            }
+            let candidate: cublasLtMatmulHeuristicResult_t = results[rank].assume_init();
+            if candidate.state.result().is_err() || candidate.workspaceSize != 0 {
+                return Ok(None);
+            }
+            let mut splits = 0u32;
+            let mut written = 0;
+            cublasLtMatmulAlgoConfigGetAttribute(
+                &candidate.algo,
+                cublasLtMatmulAlgoConfigAttributes_t::CUBLASLT_ALGO_CONFIG_SPLITK_NUM,
+                std::ptr::from_mut(&mut splits).cast(),
+                size_of_val(&splits),
+                &mut written,
+            )
+            .result()?;
+            if written != size_of_val(&splits) || splits > 1 {
+                return Ok(None);
+            }
+            Ok(Some(Plan {
+                rows,
+                bias: 0,
+                desc,
+                w,
+                x,
+                y,
+                algo: candidate.algo,
+            }))
+        }
+    }
+
+    pub fn accepts(&self, [m, n, k]: [usize; 3]) -> bool {
+        if self.tuned {
+            return matches!((m, n, k), (1500, 1280, 1280) | (1500 | 3000, 3680, 1280));
+        }
+        (1024..=4500).contains(&m) && matches!((n, k), (1280, 1280 | 3680) | (3680, 1280))
+    }
+
+    /// Caller validates contiguous BF16 W[n,k], X[m,k] and distinct FP32
+    /// Y[m,n]. False selects the ordinary cuBLAS path before writing Y.
+    pub unsafe fn run(
+        &mut self,
+        stream: &CudaStream,
+        shape: [usize; 3],
+        w: u64,
+        x: u64,
+        y: u64,
+    ) -> Result<bool> {
+        use cudarc::driver::sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE;
+        if (w | x | y) & 255 != 0 {
+            return Ok(false);
+        }
+        let Some(rank) = (match shape {
+            [_, 1280, 1280] => self.ranks[0],
+            [_, 3680, 1280] => self.ranks[1],
+            [_, 1280, 3680] => self.ranks[2],
+            _ => None,
+        }) else {
+            return Ok(false);
+        };
+        if !self.plans.contains_key(&shape) {
+            if stream.capture_status()? != CU_STREAM_CAPTURE_STATUS_NONE {
+                return Ok(false);
+            }
+            let plan = self.prepare(shape, rank)?;
+            if self.plans.len() >= 256 {
+                self.plans.clear();
+            }
+            self.plans.insert(shape, plan);
+        }
+        let Some(p) = &self.plans[&shape] else {
+            return Ok(false);
+        };
+        match lt::matmul(
+            self.handle.0,
+            p.desc.0,
+            from_ref(&1f32).cast(),
+            from_ref(&0f32).cast(),
+            w as _,
+            p.w.0,
+            x as _,
+            p.x.0,
+            y as _,
+            p.y.0,
+            y as _,
+            p.y.0,
+            &p.algo,
+            std::ptr::null_mut(),
+            0,
+            stream.cu_stream() as _,
+        ) {
+            Ok(()) => Ok(true),
+            Err(lt::CublasError(cublasStatus_t::CUBLAS_STATUS_NOT_SUPPORTED)) => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+}
+
 // SM120 BF16 only. Preserve every split-K plan: the 150-row down
 // projection in particular must still reduce four rounded partials.
 fn packed_config([rows, n, k]: [usize; 3]) -> Option<Config> {
@@ -493,6 +682,7 @@ pub struct Velocity {
     // Zero-workspace packed products alternate 50 and 150 rows.
     // Keep these few shapes separate from the ordinary workspace plans.
     plans: std::collections::HashMap<(usize, usize, usize), Plan>,
+    ada: bool,
     short_packed: bool,
     long_down: bool,
     dit: bool,
@@ -552,7 +742,11 @@ impl Velocity {
                 set(CUBLASLT_ALGO_CONFIG_SPLITK_NUM, config.splits)?;
                 set(
                     CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME,
-                    cublasLtReductionScheme_t::CUBLASLT_REDUCTION_SCHEME_OUTPUT_TYPE as u32,
+                    if self.ada && config.algorithm == 6 {
+                        cublasLtReductionScheme_t::CUBLASLT_REDUCTION_SCHEME_INPLACE as u32
+                    } else {
+                        cublasLtReductionScheme_t::CUBLASLT_REDUCTION_SCHEME_OUTPUT_TYPE as u32
+                    },
                 )?;
             }
             cublasLtMatmulAlgoCheck(
@@ -592,7 +786,7 @@ impl Velocity {
             && projection(m, n, k, self.short).is_some()
     }
 
-    pub fn new(reference: bool, mode: &str) -> Result<Self> {
+    pub fn new(reference: bool, mode: &str, ada: bool) -> Result<Self> {
         ensure!(unsafe { is_culib_present() }, "cuBLASLt unavailable");
         Ok(Self {
             plans: std::collections::HashMap::new(),
@@ -604,6 +798,7 @@ impl Velocity {
             short: std::env::var("IRO_CUDA_SHORT_LT").as_deref() == Ok("1"),
             handle: Handle(lt::create_handle()?),
             reference,
+            ada,
         })
     }
 
@@ -707,7 +902,17 @@ impl Velocity {
             self.candidate(&desc, &w, &x, &y, config, 0)?
         } else if self.reference {
             use cublasLtMatmulStages_t::*;
-            let config = if n != 32 {
+            // SM89 torch 2.10 cu128 uses two in-place partials for this
+            // ModernBERT down projection (probe_text.py).
+            let config = if self.ada && matches!((rows, n, k), (97..=128, 768, 3072)) {
+                Config {
+                    custom: 0,
+                    algorithm: 6,
+                    tile: cublasLtMatmulTile_t::CUBLASLT_MATMUL_TILE_64x64,
+                    stages: CUBLASLT_MATMUL_STAGES_64x5,
+                    splits: 2,
+                }
+            } else if n != 32 {
                 projection(rows, n, k, self.short).unwrap()
             } else {
                 Config {

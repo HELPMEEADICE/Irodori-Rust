@@ -25,7 +25,7 @@ fn long_projection_bits() -> Result<()> {
     }
     let stream = ctx.new_stream()?;
     let blas = CudaBlas::new(stream.clone())?;
-    let mut lt = Velocity::new(true, "bf16text")?;
+    let mut lt = Velocity::new(true, "bf16text", false)?;
     let src = concat!(
         include_str!("../kernels/ops.cu"),
         "\n",

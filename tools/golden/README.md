@@ -559,3 +559,27 @@ python -B tools/golden/test_rank_events.py
 Vulkan 有图回放时，标准错误会列出图内调度数和全部物理调度数。前者用总调度数减去独立计时的算子次数，两项都排除主机传输和回放标记。该比值反映打点覆盖范围，不能作为耗时占比。
 
 `--by op` 按算子合并，`kernel` 保留算子和内核，默认 `shape` 再保留原日志形状。形状表示打点处的参数，融合算子内的多次投影可能共用标签。脚本检查回放次数、CUDA 传输字节、Vulkan 时间戳个数及无回放时的调度总数。默认 `event_pct` 的分母是进程内全部外层事件时长之和，含预热和传输。`--nodes` 仅使用 `vk_node` 记录，校验图内总次数，排除外层事件，避免重复累计回放时间。CUDA 的 `host_submit_ms` 可能与事件区间重叠，不能直接相加或相减。冷初始化、额外同步和时间戳屏障都影响排名。正式性能须关闭全部诊断开关，用 `benchmarks/stress.ps1` 单独复测。
+
+### 同设备两版 Rust 追踪的逐层比较
+
+对两版使用相同模型、输入、外部噪声和配置。设置 `IRO_TRACE_HASHES=1`，分别将 synthesize 的 stderr 保存到各自 trace 目录同级的 trace.log。完整追踪用以下命令。
+
+```powershell
+python -B tools/golden/compare_ada.py <原版目录>/trace <候选目录>/trace --out <新文件.csv>
+```
+
+只检查 40 步 BF16 主采样和最终音频时，加上 `--sampling-only`。合成前在两边使用相同的过滤器。
+
+```powershell
+$names = @('ids','noise','latent','text','projected_text','time','modulations','in_proj','audio')
+$names += 0..40 | ForEach-Object { "step_$_" }
+$names += 0..39 | ForEach-Object { "velocity_$_" }
+foreach ($i in 0..11) {
+    foreach ($key in 'attention_in','attention','attn_q','attn_k','attn_v','attn_y','block','block_all') {
+        $names += "${key}_$i"
+    }
+}
+$env:IRO_TRACE_FILTER = $names -join ','
+```
+
+脚本检查有序张量形状和输入摘要，汇总同名张量的摘要变化次数。数值误差只覆盖最后保留的文件。超过 suite.py 的 BF16 门槛时保留报告并返回非零。逐位一致另查 changed_writes 和 bitwise_file。性能计时前移除 IRO_TRACE_FILTER、IRO_TRACE_HASHES 及其他诊断开关。

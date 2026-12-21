@@ -11,10 +11,15 @@ param(
     [Parameter(Mandatory)][string]$Noise,
     [Parameter(Mandatory)][string]$Out,
     [string]$Models=$env:IRODORI_MODELS,
-    [ValidateSet('cuda','vulkan')][string]$Backend='cuda'
+    [ValidateSet('cuda','vulkan')][string]$Backend='cuda',
+    [ValidateSet('auto','tf32','fp32','fp16_acc32')][string]$DecoderMath='auto',
+    [ValidateSet('tf32','fp32','fp16_acc32')][string]$ExpectedAuto='fp16_acc32'
 )
 $ErrorActionPreference='Stop'
 $Backend=$Backend.ToLowerInvariant()
+$expected=if ($DecoderMath -eq 'auto') { $ExpectedAuto } else { $DecoderMath }
+if ($expected -eq 'tf32' -and $Backend -ne 'cuda') { throw 'TF32 requires CUDA' }
+$scope=if ($expected -eq 'tf32') { 'all' } else { 'off' }
 if (!$Models) { $Models='models' }
 if (Get-ChildItem Env:IRO_*) { throw 'Use a clean environment without IRO_* overrides' }
 if (Test-Path -LiteralPath $Out) { throw 'Choose a fresh output directory' }
@@ -23,7 +28,7 @@ function Get-Digest([string]$Path) {
 }
 function Confirm-Mode($run) {
     if ($run.status -ne 'ok' -or $run.backend -ne $Backend -or $run.dtype -ne 'bf16' -or
-        $run.codec -ne 'fp32' -or $run.codec_math -ne 'fp16_acc32' -or $run.decoder_tf32_scope -ne 'off' -or
+        $run.codec -ne 'fp32' -or $run.codec_math -ne $expected -or $run.decoder_tf32_scope -ne $scope -or
         $run.sample_rate -ne 48000 -or $run.last.samples -ne 2880000 -or $run.last.frames -ne 1500 -or
         $run.last.steps -ne 40 -or $run.last.seed -ne 42) { throw 'Unexpected long case metadata' }
 }
@@ -31,7 +36,7 @@ $paths=[ordered]@{base=(Resolve-Path -LiteralPath $Base).Path;candidate=(Resolve
 $files=[ordered]@{voice=$Voice;noise=$Noise;text="$PSScriptRoot/long.txt"}
 $hashes=[ordered]@{}
 foreach ($p in ($paths+$files).GetEnumerator()) { $hashes[$p.Key]=Get-Digest $p.Value }
-$common=@('--backend',$Backend,'--models',$Models,'--dtype','bf16','--decoder-math','auto',
+$common=@('--backend',$Backend,'--models',$Models,'--dtype','bf16','--decoder-math',$DecoderMath.ToLowerInvariant(),
           '--seconds','60','--seed','42','--noise',$Noise,'--reference-audio',$Voice,
           '--text',(Get-Content $files.text -Encoding UTF8 -Raw).Trim(),'--budget-mib','6144')
 $required=@('noise','latent','in_proj','modulations','text','speaker','reference_latent')

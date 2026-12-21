@@ -54,7 +54,7 @@ fn short_split_partials() -> Result<()> {
             .collect();
         Ok(stream.clone_htod(&values)?)
     };
-    let mut lt = Velocity::new(true, "bf16text")?;
+    let mut lt = Velocity::new(true, "bf16text", false)?;
     let scratch = stream.alloc_zeros::<u8>(DIT_WORKSPACE)?;
     let work = scratch.device_ptr(&stream).0;
     for (rows, n, count) in [(193usize..=240, 1280usize, 4usize), (65..=80, 3680, 2)] {

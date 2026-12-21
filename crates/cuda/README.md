@@ -50,12 +50,17 @@ cargo test --release -p iro-cuda -- --ignored --nocapture --test-threads=1
 
 ## 精度与优化
 
+- 计算能力 8.9 默认保留原采样时间表和 SGEMM 注意力。设置 `IRO_CUDA_SM89=0` 可同时关闭以下三项优化。开关在创建设备时读取。
+  - 无局部窗口且键长不超过 2048 时，softmax 每个线程在寄存器中保留最多 8 个分数及其指数，保持 256 列步长和原 FP32 归约顺序。用 `IRO_CUDA_CACHED_SOFTMAX=0` 恢复分次读写。
+  - BF16 主模型使用打包调制表时融合 AdaLN，384 行以内每个线程块处理一行。用 `IRO_CUDA_ADALN=0` 关闭融合。
+  - BF16 热态请求在潜变量不超过 256 行、输出投影已缓存且前两步分支一致时允许从首步录图。用 `IRO_CUDA_FIRST_CAPTURE=0` 恢复从后续步骤开始录图。
+- 8.9 上核验默认 BF16 解码时给 `benchmarks/check-long.ps1` 传入 `-ExpectedAuto tf32`，校验 `codec_math=tf32`、`decoder_tf32_scope=all`。严格对照用 `-DecoderMath fp32`，校验 `fp32/off`。
 - SM120 的 BF16 主模型默认启用参考采样路径，等价于联合启用 `IRO_CUDA_GEMM=bf16text`、`IRO_CUDA_FLASH=k8`、`IRO_CUDA_WELFORD=1`、`IRO_CUDA_GELU=legacy`、`IRO_CUDA_MLP=1`、`IRO_CUDA_JOINT=1`、`IRO_CUDA_ADALN=1` 和共享层的 `IRO_BF16_DT=1`、`IRO_BATCH_CFG=1`、`IRO_CFG_TABLE=1`。设置 `IRO_CUDA_RF=0` 恢复旧的默认采样选择。明确指定任一单项参数时以该项为准，包括设为 0。未指定 GEMM 且无法初始化 cuBLASLt 时回退到原 CUDA 采样路径。
 - 打包 MLP 支持 1 至 4500 行。输入临时打包到独立输出的存储区，门控与上投影占用两块工作区，下投影复用上投影位置。4500 行共需 66,240,000 字节。先将 SiLU 舍入到 BF16，再将逐元素乘积舍入为 BF16，直接交给下投影。GPU 回放中复用相同地址。RTX 5080 Laptop 上 1500 和 3000 行独立测试分别由 1.0272、1.9982 ms 降至 0.8650、1.5436 ms，预热 5 次，50 次重放后同步取均值，常规执行和重放输出均逐位相同。
 
 - `IRO_CUDA_FLASH=efficient` 和 `IRO_CUDA_FLASH=k8` 是两个独立的 BF16 注意力对照。前者按 [PyTorch 2.10 Efficient SDPA](https://github.com/pytorch/pytorch/blob/v2.10.0/aten/src/ATen/native/transformers/cuda/mem_eff_attention/kernel_forward.h#L1102-L1241) 的顺序先将缩放后 QK 乘 log2(e)，再按 64 键一块更新最大值并对差值取 exp2。分母每 32 列独立归约，四个 lane 先按 xor 1 再按 xor 2 求和。分子在 PV 之前将未归一化的指数值转为 BF16。后者还把 QK 和 PV 的每条 m16n8k16 改成顺序两条 m16n8k8，匹配本机 PyTorch 的 [Tensor Core 指令形状](https://github.com/pytorch/pytorch/blob/v2.10.0/aten/src/ATen/native/transformers/cuda/mem_eff_attention/gemm_kernel_utils.h)。两者保持 FP32 累加和输出归一化。各自在 SM80 以上 BF16 执行，显式 FP16 沿用原 FP16 Flash 内核。数值对照须以相同设备、库版本、掩码及有效键顺序为准。
 - `IRO_CUDA_JOINT=1` 在 SM120 的 BF16 K8 路径中直接读取 CFG 分支对应的 Q、K、V 行，同时对 Q、K 执行 RoPE 并按 BF16 打包。各组上下文沿用原拼接顺序。输出经 BF16 舍入后直接写回该分支，不为行切片和拼接分配 FP32 张量。使用已有工作区，需求为 `(查询行数 + 2 × 键行数) × 1280 × 2` 字节。超出 64 MiB 或需要逐层追踪时仍执行展开路径。独立回归见 [joint.rs](tests/joint.rs)。
-- `IRO_CUDA_ADALN=1` 将 1280 维 RMSNorm、仿射变换和 BF16 舍入合在一个内核。使用现有的归约次序，在寄存器中保留原行，省去中间 FP32 张量。需要 SM120、BF16 主模型和直接读取调制表。用 `IRO_CUDA_PROFILE=1` 运行 [adaln.rs](tests/adaln.rs) 时额外比较融合前后的同步耗时。
+- `IRO_CUDA_ADALN=1` 将 1280 维 RMSNorm、仿射变换和 BF16 舍入合在一个内核。使用现有的归约次序，在寄存器中保留原行，省去中间 FP32 张量。需要 SM89 或 SM120、BF16 主模型和直接读取调制表。用 `IRO_CUDA_PROFILE=1` 运行 [adaln.rs](tests/adaln.rs) 时额外比较融合前后的同步耗时。
 - `IRO_CUDA_GEMM=bf16out` 仅在 BF16 主模型无偏置投影尝试直接由 cuBLAS 输出 BF16，再由 GPU 展开为 FP32。输入保留在同一个工作区前部以便复用，输出单独占用按 256 字节对齐的后部。cuBLAS 计算类型仍为 CUBLAS_COMPUTE_32F，但算法选择与中间归约可能受输出类型影响。有偏置层保留先加偏置再舍入的顺序。该开关不改变 FP32 DACVAE。
 - `IRO_CUDA_GEMM=bf16bias`、`bf16lt`、`bf16ref` 均包含 bf16out 的无偏置投影。对 RF 末端 1280 到 32 维的速度投影，bf16bias 使用 BF16 输出再加偏置。bf16lt 采用 cuBLASLt 默认启发式和偏置尾处理。bf16ref 在 SM120 尝试复现本机 PyTorch 2.10、cuBLAS 12.8 的分段归约和偏置舍入位置。cuBLASLt 只保存一个按行数和设备地址校验的计划，1 MiB 临时空间取自现有工作区。尝试指定算法前用库接口校验支持情况与工作区需求，失败则改用启发式结果。其他架构直接采用启发式。库和 GPU 改变后需要复验。
 - `IRO_CUDA_WELFORD=1` 对 BF16 的 768 维文本 LayerNorm 使用与 [ATen](https://github.com/pytorch/pytorch/blob/v2.10.0/aten/src/ATen/native/cuda/layer_norm_kernel.cu#L122-L229) 相同的四个 warp 合并顺序。逐线程处理连续四个值，再按 512 元素步长继续。向量化读取和显式乘加保留分组的舍入点。
@@ -135,3 +140,18 @@ RTX 5080 Laptop 的 FP32 卷积另做了两组独立 SGEMM 探测。以下读数
 - BF16 与 FP16 的图内舍入折叠使用 35×1280 输入测试，重放结果与独立舍入操作逐位一致。
 - 记录热身后两种投影序列，分别计时 20 次 CUDA Graph 重放并在前后同步。测试中重复使用同一块投影权重，不反映不同权重的缓存压力。打包输入复用后，四个 1500×1280 输入的 1280 维投影均值从 0.331 ms 变为 0.310 ms，两个 3000×1280 输入的 3680 维投影均值从 1.216 ms 变为 1.162 ms。最后一个投影输出均逐位一致。
 - 七核卷积按 11 组输入对照普通 im2col，共测得最大绝对误差 0.00004005。65536×96、dilation=3 时，10 次同步计时均值从 1.420 ms 变为 0.861 ms。1024×768、dilation=1 时从 0.499 ms 增至 1.002 ms，因此默认排除该规格。
+
+## SM89 长句实验与默认路径
+
+`IRO_CUDA_SM89=0` 关闭三轮 SM89 优化。第二轮自动调度仅在 RTX 4080 SUPER、计算能力 8.9 且 cuBLASLt 返回版本 130501 时生效。以下开关均在创建设备时读取。
+
+- BF16、20 头、无局部窗口、1500 行且键数在 1500–2048 的注意力保留两次 FP32 SGEMM。每次最多处理 384 个查询行，仍计算所有键。设置 `IRO_CUDA_SM89_TILE=0` 恢复 64 MiB 上限对应的原分块，正整数表示每块行数上限。
+- 默认 cuBLASLt 仅加速无偏置、非直接 BF16 输出的三种投影。按 [m,n,k]，方阵 [1500,1280,1280] 取启发式列表下标 2，上投影 [1500 或 3000,3680,1280] 取下标 3。BF16 输入、FP32 累加与输出，沿用原舍入内核。下投影沿用 cuBLAS。设置 `IRO_CUDA_SM89_LT=0` 可关闭。256 字节对齐、零工作区、非分段归约、录图前能够创建计划是使用该路径的条件。
+- 实验时显式设置 `IRO_CUDA_SM89_LT=1` 会覆盖自动选择。对 1024–4500 行投影使用 `IRO_CUDA_SM89_LT_RANK`（默认 0），可用 `IRO_CUDA_SM89_LT_SQUARE`、`IRO_CUDA_SM89_LT_UP`、`IRO_CUDA_SM89_LT_DOWN` 分别指定 0–7 或 off。不同库版本的列表可能变化，部分下投影会改变结果。用 `IRO_CUDA_PROFILE=1` 运行 ada_projection 测试会输出每个候选的逐位比较和同步微测。普通测试直接对照默认路径。
+- `IRO_CUDA_SM89_LONG_FLASH=k8` 或 `efficient` 仅用于数值实验。限定 BF16、20 头、无窗口、1024–1500 行，键数介于行数与 2048 之间。全局 `IRO_CUDA_FLASH` 优先。两种模式均未通过本轮 60 秒同噪声阈值，不要用于需要保持原波形的合成。
+
+## SM89 参考调度实验（6761bf3）
+
+设置 `IRO_CUDA_SM89_RF=1`，在 SM89 启用 BF16 参考采样、K8 Flash、融合投影与门控。值 `plain` 可单独检查未启用成组融合的调度。删除变量即可恢复原默认。全局 `IRO_CUDA_RF=0` 或 `IRO_CUDA_SM89=0` 会禁用该实验。复现时请清除其他实验开关，尤其是 `IRO_CUDA_FLASH` 和 `IRO_CUDA_GEMM`。解码自动模式保持 tf32/all。
+
+已在 RTX 4080 SUPER、cuBLASLt 130501、110 个文本 token、无参考音频、60 秒 long 验证。文本下投影 97–128 行按此卡 PyTorch 的两段原地归约选择 Lt 算法。不同库、设备或其他长度不能由此推定逐位一致。此选项作用于整个后端实例，未完成全场景验收，仅建议独立进程实验。

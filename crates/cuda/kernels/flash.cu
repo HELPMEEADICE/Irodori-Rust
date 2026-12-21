@@ -117,6 +117,7 @@ __device__ __forceinline__ void mma(float *d,const unsigned *a,unsigned b0,unsig
 
 // PyTorch 2.10 Efficient SDPA uses m16n8k8 for both BF16 products. A
 // single k16 instruction need not round the accumulator at the same point.
+#ifndef mma8
 __device__ __forceinline__ void mma8(float *d,const unsigned *a,unsigned b0,unsigned b1) {
     #pragma unroll
     for(int i=0;i<2;i++)
@@ -125,6 +126,8 @@ __device__ __forceinline__ void mma8(float *d,const unsigned *a,unsigned b0,unsi
             : "+f"(d[0]),"+f"(d[1]),"+f"(d[2]),"+f"(d[3])
             : "r"(a[2*i]),"r"(a[2*i+1]),"r"(i ? b1 : b0));
 }
+
+#endif
 
 // A 32-word row uses XOR swizzling instead of padding. Each 8-row
 // ldmatrix fragment then has its eight chunks in different bank groups.
