@@ -181,3 +181,9 @@ RTX 5080 Laptop，驱动 621.47，主模型 BF16，codec_math=fp16_acc32，decod
 短句优化覆盖激活、门控与下投影布局。混合时长切换时直接在显存中重排已有权重，代价是部分请求组合可能额外常驻约 108 MiB。逐时长性能及反向复测的外部负载变化见[性能记录](PERFORMANCE.md)。接下来应独立测量 100、125 行六段下投影以及 300、375 行三分支投影。长句应优先看门控、联合注意力与方阵。
 
 两版的 1312 次有序张量写入和 13 组生产双哈希匹配。8 个 Golden 音频场景、三句时长、26 组回收检查、30 组解码接缝均通过。详见[数值验收](NUMERICAL_VALIDATION.md)、[筛选过程](OPTIMIZATION.md)、[节点分析](PROFILING.md)及[设备门槛与开关](ARCHITECTURE.md)。
+
+## SM89 首轮 CUDA 优化（27dc11e）
+
+在 RTX 4080 SUPER 上验证了全局注意力 softmax 寄存器缓存、BF16 打包 AdaLN 及短句首步录图。保留既有采样和 TF32 解码策略。1–5 秒热态请求耗时中位数降低 3.48%–6.66%，60 秒 long 变化小于轮次波动，暂按持平处理。见[交叉计时](PERFORMANCE.md)、[逐层与接缝验收](NUMERICAL_VALIDATION.md)和[独立开关](crates/cuda/README.md)。其他计算能力保留原调度。
+
+下一轮优先在 SM89 独立测量长句 QK、PV、softmax 与主投影。区分图内诊断和正式计时。SM120 的参考调度、cuBLASLt 算法表及 FP16 解码均未移植。
