@@ -243,7 +243,9 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         Err(_) if tuned => lt::AdaProjection::open(true).ok(),
         _ => None,
     };
-    let mut reference = sm120 && std::env::var("IRO_CUDA_RF").as_deref() != Ok("0");
+    let ada_rf = std::env::var("IRO_CUDA_SM89_RF");
+    let mut reference = (sm120 || ada && matches!(ada_rf.as_deref(), Ok("1" | "plain")))
+        && std::env::var("IRO_CUDA_RF").as_deref() != Ok("0");
     let configured = std::env::var("IRO_CUDA_GEMM");
     let mut gemm = configured
         .as_deref()
@@ -251,7 +253,7 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         .or_else(|| reference.then_some("bf16text"));
     let velocity = match gemm {
         Some(mode @ ("bf16lt" | "bf16ref" | "bf16dit" | "bf16text")) => {
-            match lt::Velocity::new(sm120 && mode != "bf16lt", mode) {
+            match lt::Velocity::new((sm120 || reference) && mode != "bf16lt", mode) {
                 Ok(lt) => Some(lt),
                 Err(err) if configured.is_err() => {
                     // Installing the optional dispatch as the default must
@@ -266,6 +268,7 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         }
         _ => None,
     };
+    let packed_rf = sm120 || ada && reference && ada_rf.as_deref() == Ok("1");
     let flash = std::env::var("IRO_CUDA_FLASH");
     Ok(Box::new(Cuda {
         profile: Profile::open(&stream),
@@ -276,16 +279,20 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         free: Vec::new(),
         scratch: None,
         silu: None,
-        fused_swiglu: sm120
+        fused_swiglu: packed_rf
             && reference
             && std::env::var("IRO_CUDA_FUSED_SWIGLU").as_deref() != Ok("0"),
-        short_qkv: sm120 && reference && std::env::var("IRO_CUDA_SHORT_QKV").as_deref() != Ok("0"),
-        shared_qkv: sm120
+        short_qkv: packed_rf
+            && reference
+            && std::env::var("IRO_CUDA_SHORT_QKV").as_deref() != Ok("0"),
+        shared_qkv: packed_rf
             && reference
             && std::env::var("IRO_CUDA_SHARED_QKV").as_deref() != Ok("0"),
         prefix_k8: std::env::var("IRO_CUDA_PREFIX_K8").as_deref() != Ok("0"),
-        long_gemm: sm120 && reference && std::env::var("IRO_CUDA_LONG_GEMM").as_deref() != Ok("0"),
-        short_swiglu: sm120
+        long_gemm: packed_rf
+            && reference
+            && std::env::var("IRO_CUDA_LONG_GEMM").as_deref() != Ok("0"),
+        short_swiglu: packed_rf
             && reference
             && std::env::var("IRO_CUDA_SHORT_SWIGLU").as_deref() != Ok("0"),
         packed: None,
@@ -314,6 +321,7 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         legacy_gelu: std::env::var("IRO_CUDA_GELU").map_or(reference, |v| v == "legacy"),
         sm80: major >= 8,
         sm120,
+        packed_rf,
         decoder_fp16: false,
         decoder_tf32: DecoderTf32::Off,
         default_tf32: DecoderTf32::All,
@@ -333,10 +341,10 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         } else {
             None
         },
-        head_kv: sm120 && std::env::var("IRO_CUDA_HEAD_KV").as_deref() != Ok("0"),
+        head_kv: packed_rf && std::env::var("IRO_CUDA_HEAD_KV").as_deref() != Ok("0"),
         thin_adaln: (sm120 || ada) && std::env::var("IRO_CUDA_THIN_ADALN").as_deref() != Ok("0"),
-        fuse_residual: sm120 && std::env::var("IRO_CUDA_FUSE_RESIDUAL").as_deref() != Ok("0"),
-        short_matrix: sm120 && std::env::var("IRO_CUDA_SHORT_MATRIX").as_deref() != Ok("0"),
+        fuse_residual: packed_rf && std::env::var("IRO_CUDA_FUSE_RESIDUAL").as_deref() != Ok("0"),
+        short_matrix: packed_rf && std::env::var("IRO_CUDA_SHORT_MATRIX").as_deref() != Ok("0"),
         gate_kernel: match std::env::var("IRO_CUDA_PREFETCH").as_deref() {
             Ok("2") => Some("matrix_k8"),
             Ok("1") => Some("prefetch_k8"),
@@ -908,6 +916,7 @@ struct Cuda {
     legacy_gelu: bool,
     sm80: bool,
     sm120: bool,
+    packed_rf: bool,
     decoder_fp16: bool,
     decoder_tf32: DecoderTf32,
     default_tf32: DecoderTf32,
@@ -999,7 +1008,7 @@ impl Cuda {
     }
 
     fn supports_joint_k8(&self) -> bool {
-        self.sm120
+        self.packed_rf
             && self.mixed
             && !self.fp16
             && (self.reference_flash || self.flash == Some("flash64_k8"))
@@ -2346,14 +2355,14 @@ impl Backend for Cuda {
         true
     }
     fn prefer_packed_mlp(&self) -> bool {
-        self.sm120
+        self.packed_rf
             && self.mixed
             && !self.fp16
             && self.bf16_output
             && std::env::var("IRO_CUDA_MLP").map_or(self.reference, |v| v == "1")
     }
     fn packed_mlp(&mut self, out: Id, x: Id, weights: [Id; 3], rows: usize) -> Result<bool> {
-        if !(self.sm120
+        if !(self.packed_rf
             && self.mixed
             && !self.fp16
             && self.bf16_output
