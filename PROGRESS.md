@@ -193,3 +193,7 @@ RTX 5080 Laptop，驱动 621.47，主模型 BF16，codec_math=fp16_acc32，decod
 RTX 4080 SUPER、cuBLASLt 130501 采用 384 行查询分块和三个形状的 Lt 计划。60 秒 long 总耗时中位数 2515.74 → 2164.11 ms，降低 13.98%。BF16，tf32/all，40 步，48 kHz。第一轮和第二轮默认输出逐位一致。长句 Flash 的两个候选均超限，仅保留实验开关。相对现有 Python 长句 Golden 的差异仍待排查。后续建议先定位两边首次分歧的调度和投影，再评估 Flash。不要直接启用 SM120 整套参考调度。
 
 详见[交叉计时](PERFORMANCE.md)、[投影筛选](OPTIMIZATION.md)、[算子事件](PROFILING.md)、[数值与回放](NUMERICAL_VALIDATION.md)和[设备限制与开关](crates/cuda/README.md)。
+
+## SM89 第三轮长句（6761bf3）
+
+4080 SUPER 的可选 `IRO_CUDA_SM89_RF=1` 将 60 秒 long 的热推理中位数从 2180.22 ms 降到 1077.17 ms。40 步、48 kHz、BF16、解码 tf32/all。本机 Python 的 163 个采样与编码检查点逐位一致。历史 SM120 的 Python WAV 余弦仍为 0.96041，未通过跨卡阈值。默认调度不变。详见 [逐层验收](NUMERICAL_VALIDATION.md)、[计时](PERFORMANCE.md) 和 [开关](crates/cuda/README.md)。

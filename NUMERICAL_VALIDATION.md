@@ -376,3 +376,14 @@ RTX 4080 SUPER、驱动 621.14，原版 b47f7a3。long.txt，无参考，外部 
 续写设定总时长 60 秒，短句参考占用前缀 25 帧。直接传入 1500 帧噪声会被长度检查拒绝。两版改用 seed 42 生成 1475 帧噪声，核验噪声、潜变量及输出 WAV 相同。三句自动时长输入「こんにちは。今日はいい天気ですね。明日も晴れるといいですね。」预测 144 帧，两版时长张量及 WAV 一致。CUDA 单端 GPU 测试和严格解码接缝通过。check-reuse.ps1 的 21 组回收对照累计淘汰 482 个缓冲区，生成的 CSV 与[首轮记录](benchmarks/sm89-reuse.csv)逐字节一致。
 
 CUDA 单端本地包通过 x64 依赖检查、干净 PATH 合成、16 项 API 任务、WebSocket 和 IPC 退出检查。抽听 60 秒最终版第 25–30 秒，日语清楚，未听到明显爆音。未进行完整主观评价。
+
+## SM89 参考采样与同卡 Python 对照（6761bf3）
+
+固定 benchmarks/long.txt、种子 42、外部 noise.f32（SHA256 为 0ee9cad7d3cbad7bc9223cae8fc2644cd9b064cc93b0186cc2277f8b6ea5d960）、无参考音频、60 秒、40 步、48 kHz、BF16。RTX 4080 SUPER 运行 PyTorch 2.10.0+cu128，关闭 TF32。Python 源为上游 149d17f3 和 DACVAE 414c2078，原权重只读。因缺少 TorchCodec，测试进程触发参考项目的 soundfile 后备读写。历史 SM120 数据来自已有 Golden 和同输入的 phase2/kv 追踪，未在本轮重新运行 SM120。
+
+- 直接迁移参考调度后，与本机 Python 的首层文本注意力和 GeGLU 输出逐位一致，首层 MLP 下投影有 30668 个差异。probe_text.py 的 1–256 行扫描显示 97–128 行在此卡使用算法 6、64×64、64×5、两段原地归约。按该计划执行后，文本探针的 304 个共有张量及 capture.py 的 163 个非音频检查点全部逐位一致。两组有重叠，涵盖 25 层文本编码、首步 12 个 DiT 块与注意力、40 个速度及 41 个状态。
+- tf32/all 的 WAV 余弦为 0.9999998924，最大绝对误差 0.00292969。显式 fp32/off 得到相同潜变量，WAV 最大误差 0.00003052。生产回放 1 次预热和 3 次测量的 FP32 与 WAV 哈希均与 tf32/all 追踪一致。回收开关对照 21 个请求，两种哈希通过，发生 182 次回收。接缝回归通过。
+- [逐层数据](benchmarks/sm89-rf-layers.csv) 中空列为该来源未捕获。对照历史 SM120 首层文本 QKV 有 21/253440 个差异，最终潜变量相对 L2 为 0.11510，最大误差 4.89844。tf32/all 对 SM120 Python WAV 余弦 0.96041，两个平台的 Python WAV 直接对比为 0.96040。跨平台仍未通过原门槛。该结果只证明此卡及上述输入下的采样对齐。
+- 使用带参考的历史 rf20 追踪单独回放 12 层 Q/K/V，K8 对 SM120 的 23040000 个 BF16 输出有 21755 个不同，对同输入的本机 PyTorch Efficient SDPA 则为零。仅测试用的 26 位共享指数累加模型仍有 400 个差异，不能作为精确模拟器，未进入运行时。
+
+复核时用 `python -B tools/golden/check_ada_long.py <本机Golden> <完整追踪>` 检查 163 个文件及音频。在本机 Python 环境运行 `python -B tools/golden/ada_sdpa.py <无掩码RF追踪> <新目录>`，将环境变量 `IRO_CUDA_TEST_ADA_REPLAY` 指向新目录，执行 `cargo test --release --locked -p iro-cuda --test ada_replay -- --ignored --nocapture`。可另设 `IRO_CUDA_AUDIT_BITS=1` 输出两种累加模型诊断，断言始终针对实际 K8。直接使用历史 SM120 目录会暴露跨卡不一致。
