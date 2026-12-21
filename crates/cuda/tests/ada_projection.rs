@@ -30,8 +30,16 @@ fn ada_projection_bits() -> Result<()> {
     env::set_var("IRO_CUDA_GRAPHS", "1");
     let mut backends = Vec::new();
     for rank in -1..=if timed { 7 } else { 0 } {
-        env::set_var("IRO_CUDA_SM89_LT", if rank < 0 { "0" } else { "1" });
-        env::set_var("IRO_CUDA_SM89_LT_RANK", rank.to_string());
+        if rank < 0 {
+            env::set_var("IRO_CUDA_SM89_LT", "0");
+        } else if timed {
+            env::set_var("IRO_CUDA_SM89_LT", "1");
+            env::set_var("IRO_CUDA_SM89_LT_RANK", rank.to_string());
+        } else {
+            // Exercise production dispatch, including the original down projection.
+            env::remove_var("IRO_CUDA_SM89_LT");
+            env::remove_var("IRO_CUDA_SM89_LT_RANK");
+        }
         let mut g = iro_cuda::open(0)?;
         g.set_bf16(true);
         backends.push(g);
