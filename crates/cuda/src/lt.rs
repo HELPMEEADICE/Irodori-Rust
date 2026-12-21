@@ -448,9 +448,14 @@ impl Encoder {
     }
 }
 
+pub fn ada_version_matches() -> bool {
+    unsafe { is_culib_present() && cublasLtGetVersion() == 130501 }
+}
+
 /// SM89 long DiT projections. Unlike Velocity, keep FP32 output until the
 /// original rounding kernel. No addresses or scratch are bound to a plan.
 pub struct AdaProjection {
+    tuned: bool,
     ranks: [Option<usize>; 3],
     plans: std::collections::HashMap<[usize; 3], Option<Plan>>,
     handle: Handle,
@@ -459,8 +464,16 @@ pub struct AdaProjection {
 impl AdaProjection {
     const LIMIT: usize = 8;
 
-    pub fn open() -> Result<Self> {
+    pub fn open(tuned: bool) -> Result<Self> {
         ensure!(unsafe { is_culib_present() }, "cuBLASLt unavailable");
+        if tuned {
+            return Ok(Self {
+                tuned,
+                ranks: [Some(2), Some(3), None],
+                plans: Default::default(),
+                handle: Handle(lt::create_handle()?),
+            });
+        }
         let rank = |name: &str, default: Option<usize>| -> Result<Option<usize>> {
             let Ok(value) = std::env::var(name) else {
                 return Ok(default);
@@ -474,6 +487,7 @@ impl AdaProjection {
         };
         let default = rank("IRO_CUDA_SM89_LT_RANK", Some(0))?;
         Ok(Self {
+            tuned,
             ranks: [
                 rank("IRO_CUDA_SM89_LT_SQUARE", default)?,
                 rank("IRO_CUDA_SM89_LT_UP", default)?,
@@ -554,6 +568,13 @@ impl AdaProjection {
                 algo: candidate.algo,
             }))
         }
+    }
+
+    pub fn accepts(&self, [m, n, k]: [usize; 3]) -> bool {
+        if self.tuned {
+            return matches!((m, n, k), (1500, 1280, 1280) | (1500 | 3000, 3680, 1280));
+        }
+        (1024..=4500).contains(&m) && matches!((n, k), (1280, 1280 | 3680) | (3680, 1280))
     }
 
     /// Caller validates contiguous BF16 W[n,k], X[m,k] and distinct FP32

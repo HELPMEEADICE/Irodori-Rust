@@ -233,6 +233,16 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
     // Ada keeps the existing SGEMM attention, time schedule and GEMM
     // rounding. Only enable independent, order-preserving kernels here.
     let ada = (major, minor) == (8, 9) && std::env::var("IRO_CUDA_SM89").as_deref() != Ok("0");
+    let tuned = ada
+        && ctx
+            .name()
+            .is_ok_and(|name| name == "NVIDIA GeForce RTX 4080 SUPER")
+        && lt::ada_version_matches();
+    let ada_lt = match std::env::var("IRO_CUDA_SM89_LT").as_deref() {
+        Ok("1") if ada => Some(lt::AdaProjection::open(false)?),
+        Err(_) if tuned => lt::AdaProjection::open(true).ok(),
+        _ => None,
+    };
     let mut reference = sm120 && std::env::var("IRO_CUDA_RF").as_deref() != Ok("0");
     let configured = std::env::var("IRO_CUDA_GEMM");
     let mut gemm = configured
@@ -285,11 +295,7 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
             Some("bf16out" | "bf16bias" | "bf16lt" | "bf16ref" | "bf16dit" | "bf16text")
         ),
         velocity,
-        ada_lt: if ada && std::env::var("IRO_CUDA_SM89_LT").as_deref() == Ok("1") {
-            Some(lt::AdaProjection::open()?)
-        } else {
-            None
-        },
+        ada_lt,
         encoder: if sm120 && std::env::var("IRO_CUDA_ENCODER_LT").as_deref() == Ok("1") {
             match lt::Encoder::open() {
                 Ok(handle) => Some(handle),
@@ -354,6 +360,14 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         enable_graphs: std::env::var("IRO_CUDA_GRAPHS").as_deref() != Ok("0"),
         ada_first_capture: ada && std::env::var("IRO_CUDA_FIRST_CAPTURE").as_deref() != Ok("0"),
         cached_softmax: ada && std::env::var("IRO_CUDA_CACHED_SOFTMAX").as_deref() != Ok("0"),
+        ada_tile: if ada {
+            std::env::var("IRO_CUDA_SM89_TILE")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(if tuned { 384 } else { 0 })
+        } else {
+            0
+        },
         fold_rounds: std::env::var("IRO_CUDA_FUSE_ROUND").as_deref() != Ok("0"),
         fuse_adaln: (sm120 || ada)
             && std::env::var("IRO_CUDA_ADALN").map_or(
@@ -860,6 +874,7 @@ struct Cuda {
     enable_graphs: bool,
     ada_first_capture: bool,
     cached_softmax: bool,
+    ada_tile: usize,
     fold_rounds: bool,
     fuse_adaln: bool,
     stream: Arc<CudaStream>,
@@ -1973,6 +1988,20 @@ impl Cuda {
         // Keep all keys for each query. Only tile the independent query axis.
         let d = (heads * 64) as i32;
         let tile = ((64 << 20) / (4 * keys * heads)).clamp(1, rows);
+        // Bound the live score matrix for the 60 s DiT. At 1610 keys,
+        // 384 rows need 47.2 MiB, leaving room for other accesses in L2.
+        let tile = if self.ada_tile > 0
+            && self.mixed
+            && !self.fp16
+            && heads == 20
+            && window == 0
+            && rows == 1500
+            && (rows..=2048).contains(&keys)
+        {
+            tile.min(self.ada_tile)
+        } else {
+            tile
+        };
         self.packed = None;
         let p = self.workspace(size(&[keys, heads, tile])? * 4)?;
         for start in (0..rows).step_by(tile) {
@@ -3013,21 +3042,18 @@ impl Cuda {
                     ("gemm_ex", CUBLAS_COMPUTE_32F)
                 };
                 let mut ada_product = false;
-                if let Some(lt) = self.ada_lt.as_mut().filter(|_| {
+                if let Some(lt) = self.ada_lt.as_mut().filter(|lt| {
                     bf16 && self.mixed
                         && !self.fp16
                         && !direct
                         && bias == 0
-                        && (1024..=4500).contains(&m)
-                        && matches!((n, k), (1280, 1280 | 3680) | (3680, 1280))
+                        && lt.accepts([m, n, k])
                 }) {
                     measure!(self, "ada_lt_attempt", Call::Blas, unsafe {
                         ada_product = lt.run(&self.stream, [m, n, k], w, x, dst)?;
                     });
                 }
-                if ada_product {
-                    // The usual BF16 rounding below still consumes the FP32 result.
-                } else if half_product {
+                if half_product {
                     self.packed = None;
                     let count = n * k;
                     let weight = self.workspace(2 * (count + xlen))?;
@@ -3074,7 +3100,7 @@ impl Cuda {
                     measure!(self, "gemm_tf32_lt", Call::Blas, unsafe {
                         lt.run(&self.stream, [m, n, k, n], w, x, dst)?;
                     });
-                } else {
+                } else if !ada_product {
                     measure!(self, kernel, Call::Blas, unsafe {
                         cublas::result::gemm_ex(
                             *self.blas.handle(),
