@@ -231,7 +231,7 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
     }
     let sm120 = (major, minor) == (12, 0);
     // Ada keeps the existing SGEMM attention, time schedule and GEMM
-    // rounding. Only enable independent, order-preserving kernels here.
+    // rounding by default. The reference schedule is a separate opt-in.
     let ada = (major, minor) == (8, 9) && std::env::var("IRO_CUDA_SM89").as_deref() != Ok("0");
     let tuned = ada
         && ctx
