@@ -285,6 +285,11 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
             Some("bf16out" | "bf16bias" | "bf16lt" | "bf16ref" | "bf16dit" | "bf16text")
         ),
         velocity,
+        ada_lt: if ada && std::env::var("IRO_CUDA_SM89_LT").as_deref() == Ok("1") {
+            Some(lt::AdaProjection::open()?)
+        } else {
+            None
+        },
         encoder: if sm120 && std::env::var("IRO_CUDA_ENCODER_LT").as_deref() == Ok("1") {
             match lt::Encoder::open() {
                 Ok(handle) => Some(handle),
@@ -313,6 +318,15 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         mixed: false,
         fp16: major < 8,
         reference_flash: reference && flash.is_err(),
+        ada_long_flash: if ada && flash.is_err() {
+            match std::env::var("IRO_CUDA_SM89_LONG_FLASH").as_deref() {
+                Ok("k8") => Some("flash64_k8"),
+                Ok("efficient") => Some("flash64_efficient"),
+                _ => None,
+            }
+        } else {
+            None
+        },
         head_kv: sm120 && std::env::var("IRO_CUDA_HEAD_KV").as_deref() != Ok("0"),
         thin_adaln: (sm120 || ada) && std::env::var("IRO_CUDA_THIN_ADALN").as_deref() != Ok("0"),
         fuse_residual: sm120 && std::env::var("IRO_CUDA_FUSE_RESIDUAL").as_deref() != Ok("0"),
@@ -836,6 +850,8 @@ struct Cuda {
     // this first. Never retain a graph if its storage can be released.
     graph: Option<CudaGraph>,
     velocity: Option<lt::Velocity>,
+    ada_lt: Option<lt::AdaProjection>,
+    ada_long_flash: Option<&'static str>,
     encoder: Option<lt::Encoder>,
     half_lt: Option<lt::Decoder>,
     tf32_lt: Option<lt::Decoder>,
@@ -1919,6 +1935,15 @@ impl Cuda {
         if let Some(name) = self
             .flash
             .or_else(|| (self.reference_flash && !self.fp16).then_some("flash64_k8"))
+            .or_else(|| {
+                self.ada_long_flash.filter(|_| {
+                    !self.fp16
+                        && heads == 20
+                        && window == 0
+                        && (1024..=1500).contains(&rows)
+                        && (rows..=2048).contains(&keys)
+                })
+            })
             .filter(|_| self.mixed && self.sm80 && heads <= 65535)
         {
             let name = if self.fp16 { "flash64_half" } else { name };
@@ -2987,7 +3012,22 @@ impl Cuda {
                 } else {
                     ("gemm_ex", CUBLAS_COMPUTE_32F)
                 };
-                if half_product {
+                let mut ada_product = false;
+                if let Some(lt) = self.ada_lt.as_mut().filter(|_| {
+                    bf16 && self.mixed
+                        && !self.fp16
+                        && !direct
+                        && bias == 0
+                        && (1024..=4500).contains(&m)
+                        && matches!((n, k), (1280, 1280 | 3680) | (3680, 1280))
+                }) {
+                    measure!(self, "ada_lt_attempt", Call::Blas, unsafe {
+                        ada_product = lt.run(&self.stream, [m, n, k], w, x, dst)?;
+                    });
+                }
+                if ada_product {
+                    // The usual BF16 rounding below still consumes the FP32 result.
+                } else if half_product {
                     self.packed = None;
                     let count = n * k;
                     let weight = self.workspace(2 * (count + xlen))?;
