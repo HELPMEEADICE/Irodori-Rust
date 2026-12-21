@@ -682,6 +682,7 @@ pub struct Velocity {
     // Zero-workspace packed products alternate 50 and 150 rows.
     // Keep these few shapes separate from the ordinary workspace plans.
     plans: std::collections::HashMap<(usize, usize, usize), Plan>,
+    ada: bool,
     short_packed: bool,
     long_down: bool,
     dit: bool,
@@ -741,7 +742,11 @@ impl Velocity {
                 set(CUBLASLT_ALGO_CONFIG_SPLITK_NUM, config.splits)?;
                 set(
                     CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME,
-                    cublasLtReductionScheme_t::CUBLASLT_REDUCTION_SCHEME_OUTPUT_TYPE as u32,
+                    if self.ada && config.algorithm == 6 {
+                        cublasLtReductionScheme_t::CUBLASLT_REDUCTION_SCHEME_INPLACE as u32
+                    } else {
+                        cublasLtReductionScheme_t::CUBLASLT_REDUCTION_SCHEME_OUTPUT_TYPE as u32
+                    },
                 )?;
             }
             cublasLtMatmulAlgoCheck(
@@ -781,7 +786,7 @@ impl Velocity {
             && projection(m, n, k, self.short).is_some()
     }
 
-    pub fn new(reference: bool, mode: &str) -> Result<Self> {
+    pub fn new(reference: bool, mode: &str, ada: bool) -> Result<Self> {
         ensure!(unsafe { is_culib_present() }, "cuBLASLt unavailable");
         Ok(Self {
             plans: std::collections::HashMap::new(),
@@ -793,6 +798,7 @@ impl Velocity {
             short: std::env::var("IRO_CUDA_SHORT_LT").as_deref() == Ok("1"),
             handle: Handle(lt::create_handle()?),
             reference,
+            ada,
         })
     }
 
@@ -896,7 +902,17 @@ impl Velocity {
             self.candidate(&desc, &w, &x, &y, config, 0)?
         } else if self.reference {
             use cublasLtMatmulStages_t::*;
-            let config = if n != 32 {
+            // SM89 torch 2.10 cu128 uses two in-place partials for this
+            // ModernBERT down projection (probe_text.py).
+            let config = if self.ada && matches!((rows, n, k), (97..=128, 768, 3072)) {
+                Config {
+                    custom: 0,
+                    algorithm: 6,
+                    tile: cublasLtMatmulTile_t::CUBLASLT_MATMUL_TILE_64x64,
+                    stages: CUBLASLT_MATMUL_STAGES_64x5,
+                    splits: 2,
+                }
+            } else if n != 32 {
                 projection(rows, n, k, self.short).unwrap()
             } else {
                 Config {

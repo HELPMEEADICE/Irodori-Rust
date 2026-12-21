@@ -253,7 +253,11 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         .or_else(|| reference.then_some("bf16text"));
     let velocity = match gemm {
         Some(mode @ ("bf16lt" | "bf16ref" | "bf16dit" | "bf16text")) => {
-            match lt::Velocity::new((sm120 || reference) && mode != "bf16lt", mode) {
+            match lt::Velocity::new(
+                (sm120 || reference) && mode != "bf16lt",
+                mode,
+                ada && reference,
+            ) {
                 Ok(lt) => Some(lt),
                 Err(err) if configured.is_err() => {
                     // Installing the optional dispatch as the default must
