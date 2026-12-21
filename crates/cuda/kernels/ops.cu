@@ -387,6 +387,51 @@ KERNEL softmax(float *logits,int rows,int keys,int offset,int window) {
     for(int j=tx;j<keys;j+=256) p[j]*=inv;
 }
 
+// Keep logits and exponentials local through both reductions. Use the
+// same 256-column stride, warp order and FP32 exp/div as softmax above.
+template<int N>
+__device__ __forceinline__ void softmax_registers(float *p,int keys) {
+    int tx=threadIdx.x;
+    __shared__ float maxima[8], sums[8];
+    float hi=-__int_as_float(0x7f800000), values[N];
+    #pragma unroll
+    for(int i=0;i<N;i++) {
+        int j=tx+i*256;
+        values[i]=j<keys?p[j]:-__int_as_float(0x7f800000);
+        hi=fmaxf(hi,values[i]);
+    }
+    for(int m=16;m;m>>=1) hi=fmaxf(hi,__shfl_xor_sync(0xffffffff,hi,m));
+    if(tx%32==0) maxima[tx/32]=hi;
+    __syncthreads();
+    hi=maxima[tx%8];
+    for(int m=4;m;m>>=1) hi=fmaxf(hi,__shfl_xor_sync(0xffffffff,hi,m));
+    float sum=0.f;
+    #pragma unroll
+    for(int i=0;i<N;i++) {
+        if(tx+i*256<keys) {
+            values[i]=expf(values[i]-hi);
+            sum+=values[i];
+        }
+    }
+    sum=warp_sum(sum);
+    if(tx%32==0) sums[tx/32]=sum;
+    __syncthreads();
+    float inv=1.f/warp_sum(tx%32<8?sums[tx%32]:0.f);
+    #pragma unroll
+    for(int i=0;i<N;i++) {
+        int j=tx+i*256;
+        if(j<keys) p[j]=values[i]*inv;
+    }
+}
+
+KERNEL softmax_cached(float *logits,int keys) {
+    float *p=logits+blockIdx.x*keys;
+    if(keys<=256) softmax_registers<1>(p,keys);
+    else if(keys<=512) softmax_registers<2>(p,keys);
+    else if(keys<=1024) softmax_registers<4>(p,keys);
+    else softmax_registers<8>(p,keys);
+}
+
 KERNEL im2col(float *y,const float *x,int length,int input,int channels,
               int k,int stride,int pad,int dilation) {
     INDEX;
