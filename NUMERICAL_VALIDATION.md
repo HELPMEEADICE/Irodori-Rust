@@ -338,3 +338,21 @@ RTX 5080 Laptop，驱动 621.47。7d53da1 与 f311da1 两个固定的 Vulkan 单
 在 08b097f 使用 build.ps1 同时构建程序与监视器，双端和 Vulkan 单端均通过 x64 依赖检查。单端程序 SHA256 为 `E9725210C1D07B55B3645662E9994D52290B4E6E457FE363FAC1C55DFECF2F63`。正式交叉计时固定使用 [rf21-checks.csv](benchmarks/rf21-checks.csv) 的两个独立构建，未中途替换程序。另用包内程序复核 13 组 RF11 双哈希及 10 组长度切换，输出一致，切换报告与原表逐字节相同。
 
 只保留 Windows 系统路径的实卡合成通过，短句 WAV 与前述 Golden 测试中的 Vulkan 回放相同。API 16 项任务、WebSocket 完成、空闲、取消和超长消息、15 项扩展用例、服务及 IPC 退出均通过。ZIP 为 8255340 字节，84 个文件均已读回核对 SHA256、文件清单与 CRC，不含模型、声音样本或生成音频。归档 SHA256 为 `4F9168295C6E70FCED56223FF44B223AAAB8E41DB81A78E05A815A57046DCE08`。
+
+## SM89 首轮 CUDA 保序优化
+
+RTX 4080 SUPER，驱动 621.14，Windows x64，基线 88d95e6，优化实现 27dc11e。两版都用 NVRTC 13.3.33 构建并嵌入 PTX，使用同一组 cuBLAS 13 DLL。主模型 BF16，40 步，48 kHz，6144 MiB。
+
+- 运行 check-long.ps1 时指定 `-ExpectedAuto tf32`。使用 long.txt、60 秒、seed 42、外部噪声和同一段短句 Golden WAV 作为参考。该参考只用于本轮同机对照。两版均为 codec_math=tf32、decoder_tf32_scope=all。逐次比较 1312 条有序摘要，覆盖 588 个不同名称，所有摘要及最终文件一致。追踪与生产回放的 FP32 和 WAV 也逐位相同。追踪中的应用调度数从 33278 降至 31358，不代表 GPU 内核数。
+- 长句追踪使用初版候选程序，随后将相同分支条件提取为函数并补测试。正式性能与[连续请求回放](benchmarks/sm89-replay.csv)使用重建程序。每种模式从 seed 42 起依次执行 1、2、3、4、5、6、10、11、1、5 秒，跨过 256 行的录图门槛。自动 tf32/all、显式 fp32/off 共 20 组 FP32 和 WAV 双哈希均与各自基线一致。
+- 单独运行 cached_softmax_bits，在实卡逐位比较 15 种键长（1 至 2048），包括 256、512、1024 的分段边界和 1514、1610、1624。另有调度测试检查局部窗口、超过容量及关闭优化时保留旧路径。
+
+|项目|SHA256|
+|---|---|
+|基线程序|6b67bddb309a885f30edd68e25eb2faae4ada72e2a85a21746584f59206a078b|
+|逐层候选程序|e8d75e9438efd205e8bda5d2b552aa23b8691c236d7848c7470daae996f3d6bd|
+|计时及连续回放候选程序|e9517cb321d1b0392b6a274c13c1ddb6195e4bcb263a285c6e43548c67a145a0|
+|参考音频|19012c44d6e17d449ff37c43685fe995f1e2297507e347d25c347018ac5ab9a7|
+|外部噪声|0ee9cad7d3cbad7bc9223cae8fc2644cd9b064cc93b0186cc2277f8b6ea5d960|
+|长句 FP32|e131e7e648ba926dc3da4c29b4f06d029870f24e456850c394ba68fd9e09e7ff|
+|长句 WAV|7c661964d7a8482c0fc029050287c1962099be4e4393afe45c07750c1a2ae049|
