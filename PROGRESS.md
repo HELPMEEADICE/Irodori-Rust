@@ -187,3 +187,9 @@ RTX 5080 Laptop，驱动 621.47，主模型 BF16，codec_math=fp16_acc32，decod
 在 RTX 4080 SUPER 上验证了全局注意力 softmax 寄存器缓存、BF16 打包 AdaLN 及短句首步录图。保留既有采样和 TF32 解码策略。1–5 秒热态请求耗时中位数降低 3.48%–6.66%，60 秒 long 变化小于轮次波动，暂按持平处理。见[交叉计时](PERFORMANCE.md)、[逐层与接缝验收](NUMERICAL_VALIDATION.md)和[独立开关](crates/cuda/README.md)。其他计算能力保留原调度。
 
 下一轮优先在 SM89 独立测量长句 QK、PV、softmax 与主投影。区分图内诊断和正式计时。SM120 的参考调度、cuBLASLt 算法表及 FP16 解码均未移植。
+
+## SM89 第二轮长句（948a025）
+
+RTX 4080 SUPER、cuBLASLt 130501 采用 384 行查询分块和三个形状的 Lt 计划。60 秒 long 总耗时中位数 2515.74 → 2164.11 ms，降低 13.98%。BF16，tf32/all，40 步，48 kHz。第一轮和第二轮默认输出逐位一致。长句 Flash 的两个候选均超限，仅保留实验开关。相对现有 Python 长句 Golden 的差异仍待排查。后续建议先定位两边首次分歧的调度和投影，再评估 Flash。不要直接启用 SM120 整套参考调度。
+
+详见[交叉计时](PERFORMANCE.md)、[投影筛选](OPTIMIZATION.md)、[算子事件](PROFILING.md)、[数值与回放](NUMERICAL_VALIDATION.md)和[设备限制与开关](crates/cuda/README.md)。
