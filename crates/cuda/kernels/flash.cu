@@ -191,7 +191,16 @@ __device__ __forceinline__ void load_k8_tiles(unsigned b[4],const unsigned *ptr)
             :"=r"(b[0]),"=r"(b[1]),"=r"(b[2]),"=r"(b[3]):"r"(src):"memory");
 }
 
-template<int Columns,int Width>
+// On SM89 the paired BF16 instruction matched both successive K8 FP32
+// updates in the accumulator and attention replays. This does not hold
+// on SM120. Only the dedicated Ada entry point may request it.
+template<bool Paired>
+__device__ __forceinline__ void matrix_product(float *d,const unsigned *a,unsigned b0,unsigned b1) {
+    if(Paired) mma<false>(d,a,b0,b1);
+    else mma8(d,a,b0,b1);
+}
+
+template<int Columns,bool Paired,int Width>
 __device__ __forceinline__ void matrix_qk(float logits[][4],const unsigned Q[][4],
         unsigned K[][Width],int lane) {
     #pragma unroll
@@ -200,14 +209,15 @@ __device__ __forceinline__ void matrix_qk(float logits[][4],const unsigned Q[][4
         for(int j=0;j<Columns;j+=2) {
             unsigned b[4];
             load_k8_tiles<false>(b,chunk(K,(j+lane/16)*8+lane%8,i*8+(lane/8%2)*4));
-            mma8(logits[j],Q[i],b[0],b[1]);
-            mma8(logits[j+1],Q[i],b[2],b[3]);
+            matrix_product<Paired>(logits[j],Q[i],b[0],b[1]);
+            matrix_product<Paired>(logits[j+1],Q[i],b[2],b[3]);
         }
     }
 }
 
 template<bool HalfQK,bool HalfPV,bool Efficient,bool K8,bool Prefetch=false,bool Masked=false,
-         bool Matrix=false,bool Pipeline=false,bool Prefix=false,typename Input,typename Output>
+         bool Matrix=false,bool Pipeline=false,bool Prefix=false,bool Paired=false,
+         typename Input,typename Output>
 __device__ __forceinline__ void flash(
     Output *y,const Input *q,const Input *k,const Input *v,
     int rows,int keys,int heads,int window,const unsigned short *gate=nullptr,KeyGaps gaps={},
@@ -230,8 +240,8 @@ __device__ __forceinline__ void flash(
     }
     float acc[8][4]={}, den[2]={};
     float hi[2]={-3.402823466e38f,-3.402823466e38f};
-    // Ordinary packed head-major attention runs only on SM120. Two tiles
-    // hold K and V in fixed slots. Prefix and FP32 output retain three.
+    // Ordinary packed head-major attention holds K and V in two fixed
+    // slots. Prefix and FP32 output retain three.
     constexpr bool ordinary=Pipeline && !Prefix && sizeof(Output)==2;
     constexpr bool rotate=Pipeline && !ordinary;
     // Other layouts pad each row so an 8x4 fragment loads in one wave.
@@ -245,6 +255,7 @@ __device__ __forceinline__ void flash(
     static_assert(!Matrix || K8, "matrix loads require K8 MMA");
     static_assert(!Pipeline || (Matrix && Prefetch), "pipeline requires packed matrix loads");
     static_assert(!Prefix || (Pipeline && Efficient), "prefix requires online K8 attention");
+    static_assert(!Paired || (ordinary && Efficient && !HalfQK && !HalfPV), "paired requires packed BF16");
     // The 1500-row first block has 23 complete, context-free tiles.
     // Leave the partial tile intact: its softmax also sees condition keys.
     constexpr int split=23*64;
@@ -310,10 +321,10 @@ __device__ __forceinline__ void flash(
         if(Matrix) {
             // Skip only fully masked QK columns. The denominator still
             // reduces both 32-column fragments in their original order.
-            if(ordinary && start+16>=keys) matrix_qk<2>(logits,Q,K,lane);
-            else if(Pipeline && start+32>=keys) matrix_qk<4>(logits,Q,K,lane);
-            else if(ordinary && start+48>=keys) matrix_qk<6>(logits,Q,K,lane);
-            else matrix_qk<8>(logits,Q,K,lane);
+            if(ordinary && start+16>=keys) matrix_qk<2,Paired>(logits,Q,K,lane);
+            else if(Pipeline && start+32>=keys) matrix_qk<4,Paired>(logits,Q,K,lane);
+            else if(ordinary && start+48>=keys) matrix_qk<6,Paired>(logits,Q,K,lane);
+            else matrix_qk<8,Paired>(logits,Q,K,lane);
         } else {
             #pragma unroll
             for(int i=0;i<4;i++) {
@@ -426,8 +437,8 @@ __device__ __forceinline__ void flash(
                 for(int j=0;j<8;j+=2) {
                     unsigned b[4];
                     load_k8_tiles<true>(b,chunk(V,depth*16+lane%16,(j+lane/16)*4));
-                    mma8(acc[j],P,b[0],b[1]);
-                    mma8(acc[j+1],P,b[2],b[3]);
+                    matrix_product<Paired>(acc[j],P,b[0],b[1]);
+                    matrix_product<Paired>(acc[j+1],P,b[2],b[3]);
                 }
                 continue;
             }
@@ -571,6 +582,11 @@ extern "C" __global__ void __launch_bounds__(128) head_packed_matrix_k8(unsigned
         const unsigned short *q,const unsigned short *k,const unsigned short *v,
         int rows,int keys,const unsigned short *gate) {
     flash<false,false,true,true,true,false,true,true>(y,q,k,v,rows,keys,20,0,gate);
+}
+extern "C" __global__ void __launch_bounds__(128) ada_head_packed_matrix_k8(unsigned short *y,
+        const unsigned short *q,const unsigned short *k,const unsigned short *v,
+        int rows,int keys,const unsigned short *gate) {
+    flash<false,false,true,true,true,false,true,true,false,true>(y,q,k,v,rows,keys,20,0,gate);
 }
 extern "C" __global__ void __launch_bounds__(128) prefix_packed_matrix_k8(unsigned short *y,
         const unsigned short *q,const unsigned short *k,const unsigned short *v,

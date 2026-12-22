@@ -224,6 +224,7 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
             "long_down",
             "head_matrix_k8",
             "head_packed_matrix_k8",
+            "ada_head_packed_matrix_k8",
             "prefix_packed_matrix_k8",
         ] {
             f.insert(name, module.load_function(name)?);
@@ -337,6 +338,11 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         half_lt: None,
         tf32_lt: None,
         fast_decode: sm120 && std::env::var("IRO_CUDA_DECODE").as_deref() != Ok("0"),
+        ada_mid_matrix: r4
+            && packed_rf
+            && std::env::var("IRO_CUDA_SM89_MID_MATRIX").as_deref() != Ok("0"),
+        ada_flash: r4 && packed_rf && std::env::var("IRO_CUDA_SM89_K8").as_deref() != Ok("0"),
+        ada_three: r4 && std::env::var("IRO_CUDA_SM89_M3").as_deref() != Ok("0"),
         ada_decode,
         fused_conv7: sm120 && std::env::var("IRO_CUDA_FUSED_CONV7").as_deref() != Ok("0"),
         mixed: false,
@@ -484,18 +490,19 @@ struct Recording {
     commands: Vec<Command>,
 }
 impl PackedAttention {
-    // Only the first guided block starts with three copies of the same
+    // Only the first guided block starts with identical copies of the same
     // projected latent. Require the exact copy suffix before the row-local
     // AdaLN. Branch contexts are still applied independently after RoPE.
     fn repeated_input(&self, span: &[Command], a: &PackedAdaLn) -> bool {
         const LEN: usize = 1500 * 1280;
-        if (self.rows, self.branches.len(), self.batch) != (4500, 3, 1)
+        let count = self.branches.len();
+        if !matches!((self.rows, count, self.batch), (4500, 3, 1) | (3000, 2, 1))
             || (a.rows, a.out, a.index) != (self.rows, self.x, 0)
-            || span.len() < 3
+            || span.len() < count
         {
             return false;
         }
-        let copies = &span[span.len() - 3..];
+        let copies = &span[span.len() - count..];
         let source = copies[0].2;
         source != a.x
             && copies.iter().enumerate().all(|(i, &cmd)| {
@@ -696,7 +703,7 @@ fn residual_needs_a_complete_overwrite_before_any_read() {
 }
 
 #[test]
-fn sharing_requires_three_complete_identical_inputs_before_adaln() {
+fn sharing_requires_complete_identical_inputs_before_adaln() {
     let a = PackedAdaLn {
         discard: false,
         out: 3,
@@ -729,6 +736,16 @@ fn sharing_requires_three_complete_identical_inputs_before_adaln() {
             0,
         )
     });
+    let pair = PackedAttention {
+        rows: 3000,
+        branches: q.branches[..2].to_vec(),
+        ..q
+    };
+    let pair_ada = PackedAdaLn { rows: 3000, ..a };
+    assert!(pair.repeated_input(&span[..2], &pair_ada));
+    assert!(!pair.repeated_input(&span[1..], &pair_ada));
+    assert!(!pair.repeated_input(&span[..1], &pair_ada));
+    assert!(!pair.repeated_input(&span[..2], &a));
     assert!(q.repeated_input(&span, &a));
     assert!(!q.repeated_input(&span[1..], &a));
     assert!(!q.repeated_input(&span, &PackedAdaLn { index: 6, ..a }));
@@ -932,6 +949,9 @@ struct Cuda {
     default_tf32: DecoderTf32,
     fast_decode: bool,
     ada_decode: bool,
+    ada_three: bool,
+    ada_flash: bool,
+    ada_mid_matrix: bool,
     fused_conv7: bool,
     mixed: bool,
     fp16: bool,
@@ -1152,7 +1172,9 @@ impl Cuda {
         Ok(())
     }
     fn head_layout(&self, rows: usize) -> bool {
-        self.head_kv && self.gate_kernel.is_none() && rows >= 1024
+        self.head_kv
+            && self.gate_kernel.is_none()
+            && (rows >= 1024 || self.ada_mid_matrix && matches!(rows, 375 | 750))
     }
     fn branch_attention(
         &mut self,
@@ -1173,7 +1195,9 @@ impl Cuda {
         let name = if gate.as_ref().is_some_and(|g| g.prefix.is_some()) {
             "prefix_packed_matrix_k8"
         } else if gate.is_some() && self.head_layout(rows) {
-            if packed {
+            if packed && self.ada_flash && rows == 1500 && matches!(keys, 1500 | 1610 | 1624) {
+                "ada_head_packed_matrix_k8"
+            } else if packed {
                 "head_packed_matrix_k8"
             } else {
                 "head_matrix_k8"
@@ -1181,12 +1205,16 @@ impl Cuda {
         } else if packed {
             "packed_matrix_k8"
         } else if gate.is_some() {
-            self.gate_kernel
-                .unwrap_or(if rows >= 1024 || (rows <= 256 && self.short_matrix) {
+            self.gate_kernel.unwrap_or(
+                if rows >= 1024
+                    || (rows <= 256 && self.short_matrix)
+                    || (self.ada_mid_matrix && (257..1024).contains(&rows))
+                {
                     "matrix_k8"
                 } else {
                     "gated_k8"
-                })
+                },
+            )
         } else {
             "joint_k8"
         };
@@ -1257,7 +1285,21 @@ impl Cuda {
         // SDPA branches in the same slot. All addresses are 256B aligned.
         self.packed = None;
         let scratch = (4 * m + m.max(op.batch * (rows + 2 * op.max_keys))) * D * 2;
-        let (base, work) = self.projection_workspace(m, scratch)?;
+        // Per head, store 64 FP32 numerator values and four (max, sum)
+        // pairs. Never spill into the next live K/V slot or grow the
+        // existing 64 MiB allocation during capture.
+        let extra = if shared
+            && m == 3000
+            && packed_out
+            && self.prefix_k8
+            && self.head_layout(rows)
+            && scratch + rows * 20 * 72 * 4 <= 64 << 20
+        {
+            rows * 20 * 72 * 4
+        } else {
+            0
+        };
+        let (base, work) = self.projection_workspace(m, scratch + extra)?;
         let [q0, k0, v0, g0, pq] = [0, 1, 2, 3, 4].map(|i| base + i * slot);
         if let Some(ada) = ada {
             self.run_adaln(ada, pq)?;
@@ -1273,7 +1315,7 @@ impl Cuda {
         let short = self.short_qkv
             && (193..=240).contains(&m)
             && self.velocity.as_ref().is_some_and(|lt| lt.dit(m, D, D));
-        if short || (self.long_gemm && matches!(m, 1500 | 4500)) {
+        if short || (self.long_gemm && (matches!(m, 1500 | 4500) || m == 3000 && self.ada_three)) {
             let [q, k, v, g] = [q, k, v, g].map(|id| self.ptr(id, 2 * D * D));
             let (q, k, v, g) = (q?, k?, v?, g?);
             let (name, width, height) = if short {
@@ -1372,10 +1414,15 @@ impl Cuda {
                     Some(AttentionGate {
                         ptr: g0 + read,
                         packed: packed_out,
-                        // Shared raw K/V live in their third slots. FP32
-                        // numerators need two slots, lane stats less than one.
-                        prefix: (shared && packed_out && head_keys != 0 && self.prefix_k8)
-                            .then_some((k0, v0, u32::from(j != 0))),
+                        // Three branches have two spare slots before raw K/V.
+                        // For two branches append state after the whole pack.
+                        prefix: if extra != 0 {
+                            let p = base + scratch as u64;
+                            Some((p, p + (rows * D * 4) as u64, u32::from(j != 0)))
+                        } else {
+                            (shared && m == 4500 && packed_out && head_keys != 0 && self.prefix_k8)
+                                .then_some((k0, v0, u32::from(j != 0)))
+                        },
                     }),
                 )?;
                 continue;
@@ -1487,7 +1534,9 @@ impl Cuda {
         let short = self.short_swiglu
             && (65..=80).contains(&rows)
             && self.velocity.as_ref().is_some_and(|lt| lt.dit(rows, H, D));
-        let table = if short || self.fused_swiglu && matches!(rows, 1500 | 4500) {
+        let table = if short
+            || self.fused_swiglu && (matches!(rows, 1500 | 4500) || rows == 3000 && self.ada_three)
+        {
             self.silu_table()?
         } else {
             None
@@ -1528,7 +1577,10 @@ impl Cuda {
             );
         }
         if let Some(r) = residual.as_ref().filter(|r| {
-            self.long_gemm && matches!(rows, 1500 | 4500) && r.discard && r.out != weights[2]
+            self.long_gemm
+                && (matches!(rows, 1500 | 4500) || rows == 3000 && self.ada_three)
+                && r.discard
+                && r.out != weights[2]
         }) {
             return self.long_residual("long_down", rows, gate, w2, r);
         }
@@ -2753,9 +2805,14 @@ impl Backend for Cuda {
                                     && !self.fp16
                                     && self.gate_kernel.is_none()
                                     && q.batch == 1
-                                    && q.rows / q.branches.len() >= 1024
+                                    && self.projection_prefix(q.rows) == 0
+                                    && (q.rows / q.branches.len() >= 1024
+                                        || self.ada_mid_matrix
+                                            && matches!(q.rows / q.branches.len(), 375 | 750))
                                     && cmds.feeds_projection(i + 2, q.out, q.rows);
-                                let shared = self.shared_qkv && q.repeated_input(span, &a);
+                                let shared = self.shared_qkv
+                                    && (q.rows == 4500 || self.ada_three)
+                                    && q.repeated_input(span, &a);
                                 self.run_qkv(q, Some(a), packed_out, shared)?;
                                 groups.next();
                                 continue;
@@ -3042,7 +3099,8 @@ impl Cuda {
                     self.long_gemm
                         && direct
                         && bias == 0
-                        && matches!((m, n, k), (1500 | 4500, 1280, 1280))
+                        && (matches!((m, n, k), (1500 | 4500, 1280, 1280))
+                            || (m, n, k) == (3000, 1280, 1280) && self.ada_three)
                         && r.discard
                         && r.out != b
                 }) {
