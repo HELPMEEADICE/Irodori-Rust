@@ -167,7 +167,11 @@ __device__ __forceinline__ void project(bf *packed,float *out,const bf *x,const 
         unsigned pairs[Height][64];
     };
     __shared__ Temporary tmp;
-    int m=Height*blockIdx.y,n=128*blockIdx.x;
+    // Exactly ten 128-channel panels. The transposed launch visits all
+    // row tiles of one panel before moving to the next weight range.
+    bool panel_first=gridDim.x!=10;
+    int m=Height*(panel_first?blockIdx.x:blockIdx.y);
+    int n=128*(panel_first?blockIdx.y:blockIdx.x);
     int warp=threadIdx.x/32,lane=threadIdx.x%32;
     int wm=(Height/2)*(warp/2),wn=64*(warp%2);
     float acc[fragments][8][4]={};
