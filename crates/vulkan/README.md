@@ -116,6 +116,10 @@ RTX 5080 Laptop（PCI 10de:2c19）默认使用 BF16 参考调度。RTX 4080 SUPE
 
 4080 SUPER 采用已有的 legacy GELU。在 97–128 行的 3072→768 文本下投影中，每行沿 K 分成两个 1536 元素的部分。第一段舍入到 BF16，第二段以 FP32 加入，结果再舍入。启用后自动解码可选择 FP16 乘法和 FP32 累加。若要保持 FP32 解码，请显式传入 `--decoder-math fp32`。
 
+第二轮在同一开关下调整了 125、250、500、1000 行的 DiT 投影。5 秒与 20 秒均需核对 CFG 双分支及后半程单分支。诊断时可设置 `IRO_TRACE_MLP=1`，配合 `--trace` 和 `IRO_TRACE_STEP=20` 抓取该步首个块的 `mlp_in`、`mlp_out`，仅适用于合并投影的调用。清除这些变量后再计时。
+
+SM89 参考调度将采样回放限制为每批一次。FP32 解码在残差对之间检查待提交命令数，达到 32 时等待 GPU，并在第二级上采样后裁去内部块的冗余邻域，每边保留 64 行。输出样本数不变。若要单独复查这些策略，`IRO_VULKAN_SINGLE_REPLAY=0` 恢复两次回放，`IRO_VULKAN_DECODE_BATCH=0` 关闭额外的残差同步，`IRO_TRIM_STAGE2=0` 恢复原邻域。最后一项仅用于诊断，正式计时请清除。
+
 ```powershell
 $env:IRO_VULKAN_SM89_RF='1'
 ./benchmarks/stress.ps1 -Backend vulkan -Case long -DecoderMath fp32 -Out target/ada-long

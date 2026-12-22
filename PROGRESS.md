@@ -262,3 +262,9 @@ RTX 4080 SUPER、cuBLASLt 130501 采用 384 行查询分块和三个形状的 Lt
 ## Vulkan SM89 首轮（d8b5db7）
 
 4080 SUPER 可设置 IRO_VULKAN_SM89_RF=1 启用 BF16 参考调度。long 60 秒、40 步、48 kHz、fp32/off 的热中位数 3203.71 → 1115.27 ms。本机 Python 长句 163 个检查点逐位一致。standard 5 秒和 20 秒仍未通过，保持默认关闭。后续优先排查首步注意力及 MLP，以及 FP32 解码偶发长延迟。见[开关](crates/vulkan/README.md)、[性能](PERFORMANCE.md)与[逐层对照](NUMERICAL_VALIDATION.md)。
+
+## SM89 Vulkan 第二轮（432c5d3）
+
+仍需显式设置 IRO_VULKAN_SM89_RF=1，仅在 4080 SUPER 验证。标准短文本 5、10、20、60 秒与 long 60 秒的 BF16、fp32/off 均对齐本机 Python 全部 163 项。自动解码在 5、20 秒及 long 同样通过。20 秒固定短句有重复和停顿，本机 Python 也存在该现象。接下来应优先调查长尾根因、其余时长以及参考与续写输入，暂不推广到其他设备。
+
+FP32 解码在残差对之间按命令数同步，避免长时间积累命令。长句热测 16 次总中位数 1066.45 ms，解码最大值 1246.39 ms。新版本仍有两次解码超过一秒。详见[精度与试听](NUMERICAL_VALIDATION.md)、[分段顺序](ARCHITECTURE.md)、[长尾与短句计时](PERFORMANCE.md)和[设备开关](crates/vulkan/README.md)。
