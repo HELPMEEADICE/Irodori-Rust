@@ -230,6 +230,8 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
             "long_qkv",
             "long_wo",
             "long_down",
+            "ada_long_down96",
+            "ada_long_wo96",
             "ada_encoder",
             "head_matrix_k8",
             "head_packed_matrix_k8",
@@ -353,6 +355,9 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         tf32_lt: None,
         fast_decode: sm120 && std::env::var("IRO_CUDA_DECODE").as_deref() != Ok("0"),
         ada_cfg: r4 && packed_rf,
+        ada_residual96: r4
+            && packed_rf
+            && std::env::var("IRO_CUDA_SM89_RESIDUAL96").as_deref() != Ok("0"),
         ada_mid_matrix: r4
             && packed_rf
             && std::env::var("IRO_CUDA_SM89_MID_MATRIX").as_deref() != Ok("0"),
@@ -971,6 +976,7 @@ struct Cuda {
     ada_three: bool,
     ada_flash: bool,
     ada_cfg: bool,
+    ada_residual96: bool,
     ada_encoder: bool,
     ada_mid_matrix: bool,
     ada_conv: bool,
@@ -1634,8 +1640,15 @@ impl Cuda {
         let dst = self.fp(r.out, rows * D)?;
         let skip = self.fp(r.x, rows * D)?;
         let gate = self.fp(r.table, 72 * D)? + ((r.index + 2) * D * 4) as u64;
+        // 160 CTAs fill two waves on the 80-SM device. 3000-row
+        // measurements did not justify changing the 128-row tile.
+        let (name, height) = match (self.ada_residual96, rows, name) {
+            (true, 1500, "long_down") => ("ada_long_down96", 96),
+            (true, 1500, "long_wo") => ("ada_long_wo96", 96),
+            _ => (name, 128),
+        };
         let cfg = LaunchConfig {
-            grid_dim: ((D / 128) as u32, rows.div_ceil(128) as u32, 1),
+            grid_dim: ((D / 128) as u32, rows.div_ceil(height) as u32, 1),
             block_dim: (128, 1, 1),
             shared_mem_bytes: 0,
         };
