@@ -140,18 +140,64 @@ fn option(key: &str, default: bool) -> bool {
     std::env::var(key).map_or(default, |value| value == "1")
 }
 
-fn reference_device(nvidia32: bool, id: u32, mma: bool, shuffle: bool, shared: u32) -> bool {
-    nvidia32 && id == 0x2c19 && mma && shuffle && shared >= 41216
+const RTX_4080_SUPER: u32 = 0x2702;
+
+fn reference_device(
+    nvidia32: bool,
+    id: u32,
+    mma: bool,
+    shuffle: bool,
+    shared: u32,
+    ada: bool,
+) -> bool {
+    nvidia32 && (id == 0x2c19 || (ada && id == RTX_4080_SUPER)) && mma && shuffle && shared >= 41216
+}
+
+fn text_split_width(ada_rf: bool, m: usize, n: usize, k: usize) -> usize {
+    // Match the two BF16 partials observed for ModernBERT on SM89.
+    if ada_rf && matches!((m, n, k), (97..=128, 768, 3072)) {
+        1536
+    } else {
+        super::dispatch::text_interval(m, n, k)
+    }
+}
+
+#[test]
+fn ada_text_split_boundaries() {
+    for m in 96..=129 {
+        let original = super::dispatch::text_interval(m, 768, 3072);
+        assert_eq!(text_split_width(false, m, 768, 3072), original);
+        assert_eq!(
+            text_split_width(true, m, 768, 3072),
+            if (97..=128).contains(&m) {
+                1536
+            } else {
+                original
+            }
+        );
+        assert_eq!(text_split_width(true, m, 768, 768), 0);
+    }
 }
 
 #[test]
 fn rf_device_guards() {
-    assert!(reference_device(true, 0x2c19, true, true, 49152));
-    assert!(!reference_device(false, 0x2c19, true, true, 49152));
-    assert!(!reference_device(true, 0x2c18, true, true, 49152));
-    assert!(!reference_device(true, 0x2c19, false, true, 49152));
-    assert!(!reference_device(true, 0x2c19, true, false, 49152));
-    assert!(!reference_device(true, 0x2c19, true, true, 32768));
+    assert!(reference_device(true, 0x2c19, true, true, 49152, false));
+    assert!(!reference_device(
+        true,
+        RTX_4080_SUPER,
+        true,
+        true,
+        49152,
+        false
+    ));
+    assert!(!reference_device(true, 0x2c18, true, true, 49152, true));
+    for id in [0x2c19, RTX_4080_SUPER] {
+        assert!(reference_device(true, id, true, true, 41216, true));
+        assert!(!reference_device(false, id, true, true, 49152, true));
+        assert!(!reference_device(true, id, false, true, 49152, true));
+        assert!(!reference_device(true, id, true, false, 49152, true));
+        assert!(!reference_device(true, id, true, true, 41215, true));
+    }
 }
 
 fn open_config(index: usize, small_mma: bool, requested_rf: bool) -> Result<Box<Vulkan>> {
@@ -194,6 +240,7 @@ fn open_config(index: usize, small_mma: bool, requested_rf: bool) -> Result<Box<
                 adapter.mma,
                 adapter.shuffle,
                 adapter.props.limits.max_compute_shared_memory_size,
+                option("IRO_VULKAN_SM89_RF", false),
             )
             && !SHADERS[EFFICIENT].is_empty()
             && !super::coop::SHORT_SHADER.is_empty();
@@ -1917,7 +1964,12 @@ impl Backend for Vulkan {
             let interval = if !short_mma || !self.round_linear || c != 0 {
                 0
             } else if self.text_split && n == 768 {
-                super::dispatch::text_interval(m, n, k)
+                text_split_width(
+                    self.reference_rf && self.adapter.props.device_id == RTX_4080_SUPER,
+                    m,
+                    n,
+                    k,
+                )
             } else if self.dit_split {
                 super::dispatch::dit_interval(m, n, k)
             } else {
