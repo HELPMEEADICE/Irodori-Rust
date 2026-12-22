@@ -106,13 +106,19 @@ fn ada_tf32_windows() -> Result<()> {
         || ctx.name()? != "NVIDIA GeForce RTX 4080 SUPER"
         || env::var("NVIDIA_TF32_OVERRIDE").as_deref() == Ok("0")
     {
+        eprintln!("skipped: requires RTX 4080 SUPER with TF32 enabled");
         return Ok(());
     }
     // The CUDA dispatch table is qualified only for this library. Do not
     // report a successful comparison between two fallback executions.
     if !unsafe { sys::is_culib_present() && sys::cublasLtGetVersion() == 130501 } {
+        eprintln!("skipped: requires cuBLASLt 130501");
         return Ok(());
     }
+    ensure!(
+        env::var("IRO_CUDA_TF32_FIXED").as_deref() != Ok("1"),
+        "unset IRO_CUDA_TF32_FIXED to exercise the Ada TF32 kernels"
+    );
     let keys = [
         "IRO_CUDA_SM89_CONV7",
         "IRO_CUDA_SM89_SPLIT_CONV7",
