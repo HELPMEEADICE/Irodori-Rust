@@ -16,6 +16,8 @@
 
 其中 3000 行双路上投影 240 次、80.405 ms，3000 行联合投影 222 次、54.467 ms，3000 行下投影 198 次、34.889 ms。四类融合投影合计 286.345 ms。主机等待与 GPU 重叠，库内核的混合符号未归入上表。详见[筛选](OPTIMIZATION.md)和[交叉测量](PERFORMANCE.md)。
 
+明细中的 a 为 ad8c251，b 为 6a2b94e。后者在生产图中确实将 222 次 3000 行联合投影改为 24×10×4，198 次 3000 行下投影改为 24×10×1，209 次 1500 行下投影改为 16×10×1。3000 行联合投影累计 52.938 ms，下投影 35.089 ms。单次诊断未复现下投影微测的全部收益。双路 SwiGLU 仍占 126.022 ms，是最大的单项。
+
 ## SM89 第四轮生产图诊断
 
 2026-12-22，RTX 4080 SUPER SM89，WDDM 621.14，CUDA 13.3，cuBLASLt 130501。诊断用官方 long，无参考音频，60 秒、40 步、48 kHz，BF16，FP32 存储和累加，codec_math=tf32，decoder_tf32_scope=all。[Nsight Systems 明细](benchmarks/sm89-r4-profile.csv) 中 a 是冻结的第三轮 lt1，b 是 6f35abe 的 96 行投影候选。最终 35904c3 又修正了冷请求的文本 LayerNorm，正式成绩另见 [PERFORMANCE.md](PERFORMANCE.md)。
