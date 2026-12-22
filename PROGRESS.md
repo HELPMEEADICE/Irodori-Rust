@@ -258,3 +258,7 @@ RTX 4080 SUPER、cuBLASLt 130501 采用 384 行查询分块和三个形状的 Lt
 ## SM89 第三轮长句（6761bf3）
 
 4080 SUPER 的可选 `IRO_CUDA_SM89_RF=1` 将 60 秒 long 的热推理中位数从 2180.22 ms 降到 1077.17 ms。40 步、48 kHz、BF16、解码 tf32/all。本机 Python 的 163 个采样与编码检查点逐位一致。历史 SM120 的 Python WAV 余弦仍为 0.96041，未通过跨卡阈值。默认调度不变。详见 [逐层验收](NUMERICAL_VALIDATION.md)、[计时](PERFORMANCE.md) 和 [开关](crates/cuda/README.md)。
+
+## Vulkan SM89 首轮（d8b5db7）
+
+4080 SUPER 可设置 IRO_VULKAN_SM89_RF=1 启用 BF16 参考调度。long 60 秒、40 步、48 kHz、fp32/off 的热中位数 3203.71 → 1115.27 ms。本机 Python 长句 163 个检查点逐位一致。standard 5 秒和 20 秒仍未通过，保持默认关闭。后续优先排查首步注意力及 MLP，以及 FP32 解码偶发长延迟。见[开关](crates/vulkan/README.md)、[性能](PERFORMANCE.md)与[逐层对照](NUMERICAL_VALIDATION.md)。

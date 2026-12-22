@@ -464,3 +464,21 @@ CUDA 单端本地包通过 x64 依赖检查、干净 PATH 合成、16 项 API �
 - 使用带参考的历史 rf20 追踪单独回放 12 层 Q/K/V，K8 对 SM120 的 23040000 个 BF16 输出有 21755 个不同，对同输入的本机 PyTorch Efficient SDPA 则为零。仅测试用的 26 位共享指数累加模型仍有 400 个差异，不能作为精确模拟器，未进入运行时。
 
 复核时用 `python -B tools/golden/check_ada_long.py <本机Golden> <完整追踪>` 检查 163 个文件及音频。在本机 Python 环境运行 `python -B tools/golden/ada_sdpa.py <无掩码RF追踪> <新目录>`，将环境变量 `IRO_CUDA_TEST_ADA_REPLAY` 指向新目录，执行 `cargo test --release --locked -p iro-cuda --test ada_replay -- --ignored --nocapture`。可另设 `IRO_CUDA_AUDIT_BITS=1` 输出两种累加模型诊断，断言始终针对实际 K8。直接使用历史 SM120 目录会暴露跨卡不一致。
+
+## Vulkan SM89 长句同噪声对照（d8b5db7）
+
+RTX 4080 SUPER，驱动 621.14。沿用本机 PyTorch 2.10.0+cu128 关闭 TF32 的 BF16 Golden，long.txt、无参考音频、60 秒、40 步、48 kHz、种子 42，noise.f32 的 SHA256 为 0ee9cad7d3cbad7bc9223cae8fc2644cd9b064cc93b0186cc2277f8b6ea5d960。以下各行 decoder_tf32_scope 均为 off。逐位计数使用 tools/golden/check_ada_long.py，音频比较使用同一脚本的余弦和最大绝对误差。
+
+| 版本与调度 | codec_math | 相同张量 / 163 | WAV 余弦 | WAV 最大误差 |
+|---|---|---:|---:|---:|
+| 3e42a93 默认 | fp32 | 5 | 0.94989954 | 1.08340454 |
+| 973faa5 两段均舍入 | fp32 | 7 | 0.93040600 | 1.35507202 |
+| 仅首段舍入、普通 GELU 实验 | fp32 | 27 | 0.96059612 | 1.28125000 |
+| d8b5db7 开启 SM89 RF | fp32 | 163 | 0.99999999993 | 0.00003052 |
+| d8b5db7 开启 SM89 RF | fp16_acc32 | 163 | 0.99999990459 | 0.00234985 |
+
+110 行首层文本 MLP 使用相同 GeGLU 输入时，两个部分都先舍入会导致残差相加后 8129 个值不同。只舍入第一段后该层完全对齐。普通 GELU 的首次检查点差异移到 text_layers.10，改用现有 legacyErf 后全部对齐。两种解码模式的生产回放各 1 次预热、2 次测量，每次 FP32 和 WAV 的 SHA256 都与对应追踪一致。独立运行 decode_seams 和 decoder_fp16_seams 通过。诊断均不计入生产耗时。
+
+回收对照采用 benchmarks/check-reuse.ps1 的 31、32、33、34、35、36、40、60、31 秒序列，fp32/off，35 次回收，9 个请求的两种哈希均一致。关闭 SM89 RF 后，long 生产回放的两种哈希与 3e42a93 追踪一致。
+
+另用 standard 短文本的本机 Python Golden 逐组输入对应噪声，BF16、fp32/off。60 秒 WAV 余弦 0.99999999976、最大误差 0.00003052，最终潜变量逐位一致。5 秒和 20 秒的文本编码均一致，首步分别在 attention_0 和 block_0 检查点出现差异。5 秒 WAV 余弦 0.99581026、最大误差 0.38684，20 秒为 0.97900316 和 1.26459，均未通过原门槛。尚未完成实际试听、带参考和续写验收。
