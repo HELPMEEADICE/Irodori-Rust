@@ -410,6 +410,14 @@ impl Device {
         enable(false)?;
         result
     }
+    pub(crate) fn trim_stage2(&self) -> bool {
+        std::env::var("IRO_TRIM_STAGE2").map_or_else(
+            |_| {
+                self.decoder == DecoderMath::Fp32 && self.pool.borrow().backend.prefer_trim_stage2()
+            },
+            |v| v == "1",
+        )
+    }
     pub fn compact_tail(&self, step: usize) -> bool {
         step >= 1024
             && match std::env::var("IRO_COMPACT_TAIL") {

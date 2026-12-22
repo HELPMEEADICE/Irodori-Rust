@@ -59,6 +59,8 @@ struct Vulkan {
     fp16: bool,
     small_mma: bool,
     reference_rf: bool,
+    decode_batch: usize,
+    replay_batch: u32,
     pack_gate: bool,
     cta_gate: bool,
     cta_down: bool,
@@ -140,18 +142,93 @@ fn option(key: &str, default: bool) -> bool {
     std::env::var(key).map_or(default, |value| value == "1")
 }
 
-fn reference_device(nvidia32: bool, id: u32, mma: bool, shuffle: bool, shared: u32) -> bool {
-    nvidia32 && id == 0x2c19 && mma && shuffle && shared >= 41216
+const RTX_4080_SUPER: u32 = 0x2702;
+
+fn reference_device(
+    nvidia32: bool,
+    id: u32,
+    mma: bool,
+    shuffle: bool,
+    shared: u32,
+    ada: bool,
+) -> bool {
+    nvidia32 && (id == 0x2c19 || (ada && id == RTX_4080_SUPER)) && mma && shuffle && shared >= 41216
+}
+
+// Return (split width, leading residue from the end of each split).
+// SM89 uses K64 for the 125/500/1000-row down projections, but not 250.
+// Restrict changes to measured CFG shapes, including the single branch.
+fn projection_plan(ada: bool, m: usize, n: usize, k: usize) -> (usize, u32) {
+    if ada {
+        match (m, n, k) {
+            (125 | 250, 1280, 1280) => return (0, 0),
+            (125, 1280, 3680) => return (920, 24),
+            (250, 1280, 3680) => return (920, 0),
+            (500, 1280, 1280) => return (640, 0),
+            (500, 1280, 3680) => return (1840, 48),
+            (1000, 1280, 3680) => return (0, 32),
+            _ => {}
+        }
+    }
+    (dit_interval(m, n, k), 0)
+}
+
+#[test]
+fn ada_cfg_projections() {
+    for (rows, square, down, tail) in [
+        (125, 0, 920, 24),
+        (250, 0, 920, 0),
+        (500, 640, 1840, 48),
+        (1000, 0, 0, 32),
+    ] {
+        assert_eq!(projection_plan(true, rows, 1280, 1280), (square, 0));
+        assert_eq!(projection_plan(true, rows, 1280, 3680), (down, tail));
+        assert_eq!(projection_plan(true, rows, 3680, 1280), (0, 0));
+        for m in [rows - 1, rows, rows + 1] {
+            for k in [1280, 3680] {
+                let base = (dit_interval(m, 1280, k), 0);
+                assert_eq!(projection_plan(false, m, 1280, k), base);
+                if m != rows {
+                    assert_eq!(projection_plan(true, m, 1280, k), base);
+                }
+            }
+        }
+    }
+}
+
+fn ada_text_split(ada_rf: bool, m: usize, n: usize, k: usize) -> bool {
+    ada_rf && matches!((m, n, k), (97..=128, 768, 3072))
+}
+
+#[test]
+fn ada_text_split_boundaries() {
+    for m in 96..=129 {
+        assert!(!ada_text_split(false, m, 768, 3072));
+        assert_eq!(ada_text_split(true, m, 768, 3072), (97..=128).contains(&m));
+        assert!(!ada_text_split(true, m, 768, 768));
+        assert!(!ada_text_split(true, m, 1280, 3072));
+    }
 }
 
 #[test]
 fn rf_device_guards() {
-    assert!(reference_device(true, 0x2c19, true, true, 49152));
-    assert!(!reference_device(false, 0x2c19, true, true, 49152));
-    assert!(!reference_device(true, 0x2c18, true, true, 49152));
-    assert!(!reference_device(true, 0x2c19, false, true, 49152));
-    assert!(!reference_device(true, 0x2c19, true, false, 49152));
-    assert!(!reference_device(true, 0x2c19, true, true, 32768));
+    assert!(reference_device(true, 0x2c19, true, true, 49152, false));
+    assert!(!reference_device(
+        true,
+        RTX_4080_SUPER,
+        true,
+        true,
+        49152,
+        false
+    ));
+    assert!(!reference_device(true, 0x2c18, true, true, 49152, true));
+    for id in [0x2c19, RTX_4080_SUPER] {
+        assert!(reference_device(true, id, true, true, 41216, true));
+        assert!(!reference_device(false, id, true, true, 49152, true));
+        assert!(!reference_device(true, id, false, true, 49152, true));
+        assert!(!reference_device(true, id, true, false, 49152, true));
+        assert!(!reference_device(true, id, true, true, 41215, true));
+    }
 }
 
 fn open_config(index: usize, small_mma: bool, requested_rf: bool) -> Result<Box<Vulkan>> {
@@ -194,6 +271,7 @@ fn open_config(index: usize, small_mma: bool, requested_rf: bool) -> Result<Box<
                 adapter.mma,
                 adapter.shuffle,
                 adapter.props.limits.max_compute_shared_memory_size,
+                option("IRO_VULKAN_SM89_RF", false),
             )
             && !SHADERS[EFFICIENT].is_empty()
             && !super::coop::SHORT_SHADER.is_empty();
@@ -201,6 +279,7 @@ fn open_config(index: usize, small_mma: bool, requested_rf: bool) -> Result<Box<
             .unwrap_or_else(|_| if reference_rf { "efficient8" } else { "" }.to_owned());
         let welford = option("IRO_VULKAN_WELFORD", reference_rf);
         let rms = option("IRO_VULKAN_RMS1280", reference_rf);
+        let ada_rf = reference_rf && adapter.props.device_id == RTX_4080_SUPER;
         let mut engine = Box::new(Vulkan {
             profile: None,
             _instance: instance,
@@ -226,6 +305,19 @@ fn open_config(index: usize, small_mma: bool, requested_rf: bool) -> Result<Box<
             fp16: false,
             small_mma,
             reference_rf,
+            decode_batch: if ada_rf {
+                std::env::var("IRO_VULKAN_DECODE_BATCH")
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(32)
+            } else {
+                0
+            },
+            replay_batch: if ada_rf && option("IRO_VULKAN_SINGLE_REPLAY", true) {
+                1
+            } else {
+                2
+            },
             pack_gate: option(
                 "IRO_VULKAN_MLP_PACK",
                 reference_rf && option("IRO_VULKAN_CTA", true),
@@ -247,7 +339,7 @@ fn open_config(index: usize, small_mma: bool, requested_rf: bool) -> Result<Box<
             rf_split: option("IRO_VULKAN_RF_SPLIT", reference_rf),
             text_split: option("IRO_VULKAN_TEXT_SPLIT", reference_rf),
             dit_rope: option("IRO_VULKAN_ROPE", reference_rf),
-            legacy_gelu: std::env::var("IRO_VULKAN_GELU").as_deref() == Ok("legacy"),
+            legacy_gelu: std::env::var("IRO_VULKAN_GELU").map_or(ada_rf, |mode| mode == "legacy"),
             dit_split: option("IRO_VULKAN_DIT_SPLIT", reference_rf),
             vae: false,
 
@@ -816,6 +908,14 @@ impl Vulkan {
         }
     }
 
+    fn ada_rf(&self) -> bool {
+        self.reference_rf && self.adapter.props.device_id == RTX_4080_SUPER
+    }
+
+    fn projection_interval(&self, m: usize, n: usize, k: usize) -> usize {
+        projection_plan(self.ada_rf(), m, n, k).0
+    }
+
     // Three 128-row tiles give the 1280-wide CTA only 30 workgroups.
     // Keep the wider gate on CTA and preserve all split-K boundaries.
     fn use_mid_projection(&self, rows: usize, shader: usize) -> bool {
@@ -872,6 +972,12 @@ impl Vulkan {
         if !self.prefer_packed_mlp() || !(min_rows..=self.packed_mlp_max_rows()).contains(&rows) {
             return Ok(false);
         }
+        // The wide down shader cannot combine split-K partials.
+        if self.pipelines[SHORT_DOWN] == vk::Pipeline::null()
+            && self.projection_interval(rows, 1280, 3680) != 0
+        {
+            return Ok(false);
+        }
         ensure!(out != x && !weights.contains(&out), "MLP output alias");
         let [input, output] = [self.arena.view(x)?, self.arena.view(out)?];
         let [gate, up, down] = weights;
@@ -915,13 +1021,15 @@ impl Vulkan {
                 gate_grid.shader = TILED_GATE;
             }
             gate_grid.constants[6] = u32::from(tiled_down);
-            gate_grid.constants[7] = dit_interval(rows, 3680, 1280) as u32;
+            gate_grid.constants[7] = self.projection_interval(rows, 3680, 1280) as u32;
             self.enqueue(gate_grid, [hidden, gate_input, gate, up])?;
             let mut down_grid = grid(SHORT_DOWN, 1280, 3680, 1280 / 32);
-            down_grid.constants[7] = dit_interval(rows, 1280, 3680) as u32;
+            let (interval, tail) = projection_plan(self.ada_rf(), rows, 1280, 3680);
+            down_grid.constants[7] = interval as u32;
+            down_grid.constants[8] = tail;
             if tiled_down {
                 down_grid.shader = TILED_DOWN;
-            } else if parallel_down(rows) && self.pipelines[SPLIT6] != vk::Pipeline::null() {
+            } else if parallel_down(interval) && self.pipelines[SPLIT6] != vk::Pipeline::null() {
                 down_grid.shader = SPLIT6;
             }
             self.enqueue(down_grid, [output, hidden, down, down])?;
@@ -950,7 +1058,10 @@ impl Vulkan {
             }
             self.enqueue(expand, [hidden, gate_input, gate, up])?;
             let mut project = grid(MLP_DOWN, 1280, 3680, 1280 / 64);
-            if self.cta_down && self.use_mid_projection(rows, SHORT_DOWN) {
+            let (interval, tail) = projection_plan(self.ada_rf(), rows, 1280, 3680);
+            project.constants[8] = tail;
+            if (self.cta_down && self.use_mid_projection(rows, SHORT_DOWN)) || interval != 0 {
+                project.constants[7] = interval as u32;
                 // The gate writes packed BF16. Only the final tile reads
                 // padding in scratch, and short.comp masks those stores.
                 project.shader = SHORT_DOWN;
@@ -1211,7 +1322,7 @@ impl Backend for Vulkan {
                 // A K8 split can start in the middle of a stored K16 fragment.
                 (1280, 3680) => {
                     self.pipelines[TILED_DOWN] != vk::Pipeline::null()
-                        && dit_interval(m, n, k).is_multiple_of(16)
+                        && self.projection_interval(m, n, k).is_multiple_of(16)
                         && self.prefer_tiled_weight(m, 3680, 1280)
                 }
                 _ => false,
@@ -1298,7 +1409,7 @@ impl Backend for Vulkan {
         )?;
         grid.shader = TILED_PROJ;
         grid.groups = [40, tiles, 1];
-        grid.constants[7] = dit_interval(m, 1280, 1280) as u32;
+        grid.constants[7] = self.projection_interval(m, 1280, 1280) as u32;
         self.enqueue(grid, [y, packed, b, a])?;
         Ok(true)
     }
@@ -1566,7 +1677,7 @@ impl Backend for Vulkan {
         };
         // Keep submissions bounded for WDDM and avoid accumulating many
         // secondary command buffers in a single driver batch.
-        if self.replays >= 2 {
+        if self.replays >= self.replay_batch {
             self.sync()?;
         }
         self.record()?;
@@ -1613,6 +1724,9 @@ impl Backend for Vulkan {
     }
     fn prefer_compact_tail(&self) -> bool {
         self.adapter.nvidia32
+    }
+    fn prefer_trim_stage2(&self) -> bool {
+        self.ada_rf() && self.reference_schedule() && !self.vae
     }
     fn prefer_residual7(&self) -> bool {
         self.reference_schedule()
@@ -1872,6 +1986,8 @@ impl Backend for Vulkan {
                 && n == 1280
                 && k == 1280
                 && c == 0
+                && (self.projection_interval(m, n, k) == 0
+                    || self.pipelines[SHORT_PROJ] != vk::Pipeline::null())
                 && (((16..=288).contains(&m) && self.pipelines[SHORT_PROJ] != vk::Pipeline::null())
                     || (1024..=3000).contains(&m)
                     || (self.short_mlp && (289..1024).contains(&m))
@@ -1890,10 +2006,13 @@ impl Backend for Vulkan {
                         constants: grid.constants,
                     };
                     self.enqueue(pack, [packed, buffers[1], buffers[1], buffers[1]])?;
-                    if m <= 288 || (self.use_mid_projection(m, SHORT_PROJ) && self.cta_projection) {
+                    if m <= 288
+                        || (self.use_mid_projection(m, SHORT_PROJ) && self.cta_projection)
+                        || self.projection_interval(m, n, k) != 0
+                    {
                         grid.shader = SHORT_PROJ;
                         grid.groups = [1280 / 32, tiles, 1];
-                        grid.constants[7] = dit_interval(m, n, k) as u32;
+                        grid.constants[7] = self.projection_interval(m, n, k) as u32;
                         buffers[1] = packed;
                         return self.enqueue(grid, buffers);
                     }
@@ -1917,9 +2036,17 @@ impl Backend for Vulkan {
             let interval = if !short_mma || !self.round_linear || c != 0 {
                 0
             } else if self.text_split && n == 768 {
-                super::dispatch::text_interval(m, n, k)
+                if ada_text_split(self.ada_rf(), m, n, k) {
+                    // In-place split-K rounds only the first partial before addition.
+                    grid.constants[8] = 1;
+                    k / 2
+                } else {
+                    super::dispatch::text_interval(m, n, k)
+                }
             } else if self.dit_split {
-                super::dispatch::dit_interval(m, n, k)
+                let (interval, tail) = projection_plan(self.ada_rf(), m, n, k);
+                grid.constants[11] = tail;
+                interval
             } else {
                 0
             };
@@ -1936,7 +2063,10 @@ impl Backend for Vulkan {
                 && k % 16 == 0
                 && m.div_ceil(32) <= 65535
             {
-                let short = rf_split || interval != 0 || (short_mma && m <= 128 && n / 16 <= 65535);
+                let short = rf_split
+                    || interval != 0
+                    || grid.constants[11] != 0
+                    || (short_mma && m <= 128 && n / 16 <= 65535);
                 let (tm, tn) = if short { (16, 16) } else { (32, 64) };
                 grid.constants[7] = if rf_split { 192 } else { interval as u32 };
                 grid.shader = SHADERS.len() + usize::from(short);

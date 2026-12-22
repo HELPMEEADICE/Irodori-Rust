@@ -788,7 +788,18 @@ impl Device {
                         &m,
                         Some(
                             &self.project_branches(&self.adaln(&x, &m)?, projections, |h| {
-                                self.mlp(h, &key)
+                                let probe = detail
+                                    && i == 0
+                                    && projections == 1
+                                    && std::env::var_os("IRO_TRACE_MLP").is_some();
+                                if probe {
+                                    self.dump("mlp_in", h)?;
+                                }
+                                let y = self.mlp(h, &key)?;
+                                if probe {
+                                    self.dump("mlp_out", &y)?;
+                                }
+                                Ok(y)
                             })?,
                         ),
                     )

@@ -38,13 +38,17 @@ void main(){
     for(uint start=0;start<K;start+=interval){
         ACC acc[4];
         [[unroll]] for(uint i=0;i<4;i++) acc[i]=ACC(0.);
-        uint stop=min(start+interval,K), t=start;
+        uint stop=min(start+interval,K);
+        // The SM89 K64 plan consumes the final incomplete tile first.
+        uint tail=mode==2?p[8]:0;
+        uint t=start;
         // A split with an eight-element residue consumes it first.
         // Suppress the other half of A before the first K16 instruction.
         if(mode==2 && ((stop-start)&8u)!=0){
+            uint head=tail==0?t:stop-tail;
             [[unroll]] for(uint i=0;i<8;i++){
                 uint j=i*32+lane;
-                X[j]=j%8<4?a[((row+j/8)*K+t)/2+j%8]:0;
+                X[j]=j%8<4?a[((row+j/8)*K+head)/2+j%8]:0;
             }
             subgroupBarrier();
             MAT_A x0,x1;
@@ -52,7 +56,7 @@ void main(){
             coopMatLoad(x1,X,128,8,gl_CooperativeMatrixLayoutRowMajor);
             [[unroll]] for(uint j=0;j<2;j++){
                 MAT_B w;
-                coopMatLoad(w,b,((col+16*j)*K+t)/2,K/2,gl_CooperativeMatrixLayoutColumnMajor);
+                coopMatLoad(w,b,((col+16*j)*K+head)/2,K/2,gl_CooperativeMatrixLayoutColumnMajor);
                 acc[j]=coopMatMulAdd(x0,w,acc[j]);
                 acc[j+2]=coopMatMulAdd(x1,w,acc[j+2]);
             }
@@ -60,15 +64,17 @@ void main(){
             t+=8;
         }
         for(;t<stop;t+=16){
+            uint pos=t;
+            if(mode==2 && tail!=0) pos=t<start+tail?t+interval-tail:t-tail;
             MAT_A x0,x1;
             MAT_B w0,w1;
             // A packs both 16-row halves next to each other for each K16.
             uint stride=tiled?8:K/2;
-            uint inputBase=row*(K/2)+(tiled?t*16:t/2);
+            uint inputBase=row*(K/2)+(tiled?pos*16:pos/2);
             coopMatLoad(x0,a,inputBase,stride,gl_CooperativeMatrixLayoutRowMajor);
             coopMatLoad(x1,a,inputBase+16*stride,stride,gl_CooperativeMatrixLayoutRowMajor);
             // Each contiguous 16x16 B fragment occupies 128 packed words.
-            uint base=tiled?col*(K/2)+t*8:(col*K+t)/2;
+            uint base=tiled?col*(K/2)+pos*8:(col*K+pos)/2;
             coopMatLoad(w0,b,base,stride,gl_CooperativeMatrixLayoutColumnMajor);
             if(gated) coopMatLoad(w1,up,base,stride,gl_CooperativeMatrixLayoutColumnMajor);
             else coopMatLoad(w1,b,base+8*K,stride,gl_CooperativeMatrixLayoutColumnMajor);

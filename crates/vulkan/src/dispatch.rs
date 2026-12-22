@@ -131,15 +131,17 @@ pub fn dit_interval(m: usize, n: usize, k: usize) -> usize {
 
 // Only six-way down projections showed a consistent benefit. Preserve
 // the original short shader for the three- and four-part reductions.
-pub fn parallel_down(rows: usize) -> bool {
-    let interval = dit_interval(rows, 1280, 3680);
+pub fn parallel_down(interval: usize) -> bool {
     interval != 0 && 3680usize.div_ceil(interval) == 6
 }
 
 #[test]
 fn short_split_boundaries() {
     for rows in 16..=288 {
-        assert_eq!(parallel_down(rows), (97..=128).contains(&rows));
+        assert_eq!(
+            parallel_down(dit_interval(rows, 1280, 3680)),
+            (97..=128).contains(&rows)
+        );
     }
 }
 

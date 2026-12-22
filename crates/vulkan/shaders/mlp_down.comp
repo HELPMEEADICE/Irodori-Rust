@@ -18,7 +18,9 @@ void main(){
     uint lane=gl_SubgroupInvocationID,row=gl_WorkGroupID.y*32,col=gl_WorkGroupID.x*64;
     ACC acc[8];
     [[unroll]] for(uint i=0;i<8;i++) acc[i]=ACC(0.);
-    for(uint t=0;t<K;t+=16){
+    uint tail=projection?0:p[8];
+    for(uint pos=0;pos<K;pos+=16){
+        uint t=pos<tail?K-tail+pos:pos-tail;
         coopmat<bfloat16_t,gl_ScopeSubgroup,16,16,gl_MatrixUseA> x0,x1;
         coopMatLoad(x0,a,(row*K+t)/2,K/2,gl_CooperativeMatrixLayoutRowMajor);
         coopMatLoad(x1,a,((row+16)*K+t)/2,K/2,gl_CooperativeMatrixLayoutRowMajor);
