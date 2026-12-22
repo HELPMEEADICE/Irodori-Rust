@@ -314,8 +314,23 @@ impl Decoder {
         // Reject unsupported FP16 tiles during policy selection, before inference.
         // Individual layouts are still checked when their plans are cached.
         if half {
-            decoder.prepare([120, 1536, 7168, 1536])?;
-            decoder.prepare([256, 96, 672, 672])?;
+            // Check every DACVAE projection and both the dense and interleaved
+            // conv7 destinations. The same non-split HMMA plan must work
+            // for short tails and for all channels on Ada and Blackwell.
+            for (n, k) in [
+                (1536, 7168),
+                (18432, 1536),
+                (7680, 768),
+                (3072, 384),
+                (384, 192),
+            ] {
+                decoder.prepare([120, n, k, n])?;
+            }
+            for c in [96, 192, 384, 768] {
+                decoder.prepare([256, c, c, c])?;
+                decoder.prepare([256, c, 7 * c, c])?;
+                decoder.prepare([1, c, 7 * c, 7 * c])?;
+            }
         }
         Ok(decoder)
     }

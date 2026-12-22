@@ -346,7 +346,10 @@ impl Device {
         self.pool.borrow().backend.decoder_fp16_ready()
     }
     pub fn configure_auto_decoder(&mut self) -> Result<()> {
-        if self.dtype() == "bf16" && self.prepare_fp16_decoder(true)? {
+        if self.dtype() == "bf16"
+            && self.pool.borrow().backend.prefer_fp16_decoder()
+            && self.prepare_fp16_decoder(true)?
+        {
             return Ok(());
         }
         self.configure_decoder(self.supports_decoder_tf32())
@@ -411,10 +414,12 @@ impl Device {
         step >= 1024
             && match std::env::var("IRO_COMPACT_TAIL") {
                 Ok(value) => value == "1",
-                Err(_) => {
-                    self.decoder == DecoderMath::Tf32
-                        || self.pool.borrow().backend.prefer_compact_tail()
-                }
+                // Metadata and seam checks also query this outside the decode guard.
+                Err(_) => match self.decoder {
+                    DecoderMath::Tf32 => true,
+                    DecoderMath::Fp16Acc32 => self.pool.borrow().backend.prefer_fp16_compact_tail(),
+                    DecoderMath::Fp32 => self.pool.borrow().backend.prefer_compact_tail(),
+                },
             }
     }
     pub fn fused_residual(&self) -> bool {
