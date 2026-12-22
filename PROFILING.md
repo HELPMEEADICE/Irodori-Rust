@@ -1,5 +1,19 @@
 # 第二阶段实测与瓶颈排序
 
+## SM89 跨版本对照
+
+在 PowerShell 7 独立会话中运行以下命令。输入文件应当是受信任且与当前 ops.cu、flash.cu 兼容的旧版 up.cu。测试会用 NVRTC 编译它，在同一流对照两版同名 SwiGLU 内核，核对 BF16 结果和保护区。默认不提供文件时继续用通用内核作对照。SWIGLU_RESOURCES 依次给出名称、行数、每线程寄存器数、每线程局部内存字节和每块共享内存字节。SWIGLU_US 是前后均同步的 64 次图回放均值。
+
+```powershell
+$old = Join-Path $env:TEMP ([guid]::NewGuid().ToString() + '.cu')
+git show 7f5c6ad:crates/cuda/kernels/up.cu | Set-Content -Encoding utf8NoBOM $old
+$env:IRO_CUDA_TEST_SWIGLU_BASE = $old
+$env:IRO_CUDA_PROFILE = '1'
+cargo test --release --locked -p iro-cuda --test swiglu -- --ignored --nocapture
+```
+
+正式计时另开无诊断开关的终端。用 `python -B benchmarks/sm89-drift.py <新CSV> <单进程或交叉测试目录> ...` 处理 stress.ps1 的 long 目录（启用 -Telemetry 或 -PowerReasons）或 sm89-r4.ps1 的 -Cases long -BothFp16 输出。首尾窗口各取至多 10 个热请求且不重叠。设备峰值含启动和预热，时钟、功耗、温度取利用率至少 95% 的采样点中位数。事件列为空表示未采集。仅支持单卡观测，整卡数据不能归到单个请求。
+
 ## SM89 双路 SwiGLU 按形状拆分（c4169e9）
 
 RTX 4080 SUPER SM89，驱动 621.14，NVRTC 13.3，cuBLASLt 130501。A 为上轮固定的 6a2b94e，B 为 c4169e9。两侧都用 RF、BF16、codec_math=fp16_acc32、decoder_tf32_scope=off，官方 long 60 秒、40 步、48 kHz。各启动一次 Nsight Systems 的 CUDA Graph 节点诊断，预热一次，取两次 11520000 字节音频读回之间的一次请求。使用下文命令并将 --decoder-math 改为 fp16_acc32，汇总时用 `python -B benchmarks/profile-sm89.py A.sqlite B.sqlite grid.csv --by-grid`。默认不传 --by-grid 保留旧的按符号汇总。
