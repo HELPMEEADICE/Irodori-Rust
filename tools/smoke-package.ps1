@@ -16,6 +16,7 @@ param(
     [ValidateSet('both','cuda','vulkan','all')][string]$Backend = 'both',
     [string]$Package,
     [string]$Models,
+    [switch]$Sm89RF,
     [ValidateRange(0,65535)][int]$CudaDevice = 0,
     [ValidateRange(0,65535)][int]$VulkanDevice = 0,
     [string]$OutputDirectory = "$PSScriptRoot\..\artifacts\package-smoke",
@@ -43,6 +44,7 @@ function Invoke-ReleaseCommand([string]$Folder, [string]$Arguments) {
         }
     }
     $vars['PATH'] = "$env:SystemRoot\System32;$env:SystemRoot"
+    if ($Sm89RF) { $vars['IRO_CUDA_SM89_RF']='1' }
     if ($Models) { $vars['IRODORI_MODELS'] = $Models }
     $p = [Diagnostics.Process]::Start($info)
     try {
@@ -91,6 +93,7 @@ function Measure-ReleaseWave([string]$File) {
     return [Math]::Round(10 * [Math]::Log10($ac / (32768.0 * 32768.0)),2)
 }
 
+if ($Sm89RF -and $Backend -ne 'cuda') {throw '-Sm89RF requires -Backend cuda'}
 if (!$env:SystemRoot -or ![Environment]::Is64BitProcess) { throw 'Use 64-bit Windows PowerShell.' }
 if ($Package -and $Backend -eq 'all') { throw 'Choose one package type when using -Package.' }
 if ($Backend -eq 'vulkan' -and $DecoderMath -eq 'tf32') { throw 'Vulkan cannot use TF32.' }
@@ -132,6 +135,10 @@ foreach ($build in $packages) {
             $result.last.steps -ne 40 -or $result.last.seed -ne 42 -or
             $result.last.samples -ne 96000 -or $result.sample_rate -ne 48000) {
             throw "Unexpected inference metadata for $build / $api"
+        }
+        if ($Sm89RF -and ($result.last.reference_schedule -isnot [bool] -or !$result.last.reference_schedule -or
+            ($math -eq 'tf32' -and $result.decoder_tf32_scope -ne 'all'))) {
+            throw 'Unexpected SM89 reference schedule or decoder scope'
         }
         $level = Measure-ReleaseWave $wav
         [pscustomobject]@{

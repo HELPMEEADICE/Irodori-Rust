@@ -603,12 +603,17 @@ impl Device {
             && std::env::var_os("IRO_NO_GRAPH").is_none();
         // alternating_velocity evaluates its two branches separately. Keep
         // the reference GEMM row count for attention, MLP and output alike.
+        let reference_cfg = reference && self.prefer_reference_cfg();
         let separate = s.cfg_guidance_mode == "alternating"
             && self.dtype() == "bf16"
-            && std::env::var("IRO_ALTERNATING_SPLIT").as_deref() == Ok("1");
+            && std::env::var("IRO_ALTERNATING_SPLIT").map_or(reference_cfg, |v| v == "1");
         let batch_cfg = !separate && bf16_flag("IRO_BATCH_CFG");
         let direct_branch = self.direct_branch(noise.rows);
-        let restore_gaps = reference && self.prefer_masked_attention();
+        // Dropping text still leaves speaker keys in branch two. Their
+        // original offsets determine the BF16 softmax tile boundaries.
+        let later_keys =
+            c.speaker.is_some() || c.voice.is_some() || c.style.is_some() || c.prefix.is_some();
+        let restore_gaps = reference && self.prefer_condition_gaps(later_keys);
         let widths = [
             c.text.rows.max(c.plain.as_ref().map_or(0, |v| v.rows)),
             c.speaker.as_ref().map_or(2, |v| v.rows),

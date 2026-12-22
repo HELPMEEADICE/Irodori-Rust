@@ -134,6 +134,8 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
             "\n",
             include_str!("../kernels/conv7.cu"),
             "\n",
+            include_str!("../kernels/ada_encoder.cu"),
+            "\n",
             include_str!("../kernels/short.cu")
         ),
         nvrtc::CompileOptions {
@@ -217,13 +219,23 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
             "init_silu",
             "dual_swiglu",
             "conv7_fused_half",
+            "conv7_fused_tf32",
+            "conv7_split_tf32",
+            "conv1_skip_tf32",
+            "col2im_ada4",
+            "conv7_weights_tf32",
+            "conv7_snake_input_tf32",
             "short_qkv",
             "short_swiglu",
             "long_qkv",
             "long_wo",
             "long_down",
+            "ada_long_down96",
+            "ada_long_wo96",
+            "ada_encoder",
             "head_matrix_k8",
             "head_packed_matrix_k8",
+            "ada_head_packed_matrix_k8",
             "prefix_packed_matrix_k8",
         ] {
             f.insert(name, module.load_function(name)?);
@@ -244,6 +256,10 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         _ => None,
     };
     let ada_rf = std::env::var("IRO_CUDA_SM89_RF");
+    let r4 = tuned
+        && ada_rf.as_deref() == Ok("1")
+        && std::env::var("IRO_CUDA_SM89_R4").as_deref() != Ok("0")
+        && std::env::var("IRO_CUDA_RF").as_deref() != Ok("0");
     let mut reference = (sm120 || ada && matches!(ada_rf.as_deref(), Ok("1" | "plain")))
         && std::env::var("IRO_CUDA_RF").as_deref() != Ok("0");
     let configured = std::env::var("IRO_CUDA_GEMM");
@@ -258,7 +274,7 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
                 mode,
                 ada && reference,
             ) {
-                Ok(lt) => Some(lt),
+                Ok(lt) => Some(lt.with_ada_r4(r4)),
                 Err(err) if configured.is_err() => {
                     // Installing the optional dispatch as the default must
                     // not make an existing cuBLAS-only setup unusable.
@@ -273,6 +289,9 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         _ => None,
     };
     let packed_rf = sm120 || ada && reference && ada_rf.as_deref() == Ok("1");
+    let ada_decode = r4 && packed_rf && std::env::var("IRO_CUDA_DECODE").as_deref() != Ok("0");
+    let ada_encoder =
+        r4 && packed_rf && std::env::var("IRO_CUDA_SM89_ENCODER").as_deref() != Ok("0");
     let flash = std::env::var("IRO_CUDA_FLASH");
     Ok(Box::new(Cuda {
         profile: Profile::open(&stream),
@@ -307,7 +326,10 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         ),
         velocity,
         ada_lt,
-        encoder: if sm120 && std::env::var("IRO_CUDA_ENCODER_LT").as_deref() == Ok("1") {
+        ada_encoder,
+        encoder: if ada_encoder
+            || sm120 && std::env::var("IRO_CUDA_ENCODER_LT").as_deref() == Ok("1")
+        {
             match lt::Encoder::open() {
                 Ok(handle) => Some(handle),
                 Err(e) => {
@@ -332,6 +354,20 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         half_lt: None,
         tf32_lt: None,
         fast_decode: sm120 && std::env::var("IRO_CUDA_DECODE").as_deref() != Ok("0"),
+        ada_reference: r4 && packed_rf,
+        ada_residual96: r4
+            && packed_rf
+            && std::env::var("IRO_CUDA_SM89_RESIDUAL96").as_deref() != Ok("0"),
+        ada_mid_matrix: r4
+            && packed_rf
+            && std::env::var("IRO_CUDA_SM89_MID_MATRIX").as_deref() != Ok("0"),
+        ada_flash: r4 && packed_rf && std::env::var("IRO_CUDA_SM89_K8").as_deref() != Ok("0"),
+        ada_three: r4 && std::env::var("IRO_CUDA_SM89_M3").as_deref() != Ok("0"),
+        ada_decode,
+        ada_split: ada_decode && std::env::var("IRO_CUDA_SM89_SPLIT_CONV7").as_deref() != Ok("0"),
+        ada_point: ada_decode && std::env::var("IRO_CUDA_SM89_CONV1").as_deref() != Ok("0"),
+        ada_col: ada_decode && std::env::var("IRO_CUDA_SM89_COL2IM").as_deref() != Ok("0"),
+        ada_conv: ada_decode && std::env::var("IRO_CUDA_SM89_CONV7").as_deref() != Ok("0"),
         fused_conv7: sm120 && std::env::var("IRO_CUDA_FUSED_CONV7").as_deref() != Ok("0"),
         mixed: false,
         fp16: major < 8,
@@ -478,18 +514,19 @@ struct Recording {
     commands: Vec<Command>,
 }
 impl PackedAttention {
-    // Only the first guided block starts with three copies of the same
+    // Only the first guided block starts with identical copies of the same
     // projected latent. Require the exact copy suffix before the row-local
     // AdaLN. Branch contexts are still applied independently after RoPE.
     fn repeated_input(&self, span: &[Command], a: &PackedAdaLn) -> bool {
         const LEN: usize = 1500 * 1280;
-        if (self.rows, self.branches.len(), self.batch) != (4500, 3, 1)
+        let count = self.branches.len();
+        if !matches!((self.rows, count, self.batch), (4500, 3, 1) | (3000, 2, 1))
             || (a.rows, a.out, a.index) != (self.rows, self.x, 0)
-            || span.len() < 3
+            || span.len() < count
         {
             return false;
         }
-        let copies = &span[span.len() - 3..];
+        let copies = &span[span.len() - count..];
         let source = copies[0].2;
         source != a.x
             && copies.iter().enumerate().all(|(i, &cmd)| {
@@ -690,7 +727,7 @@ fn residual_needs_a_complete_overwrite_before_any_read() {
 }
 
 #[test]
-fn sharing_requires_three_complete_identical_inputs_before_adaln() {
+fn sharing_requires_complete_identical_inputs_before_adaln() {
     let a = PackedAdaLn {
         discard: false,
         out: 3,
@@ -723,6 +760,16 @@ fn sharing_requires_three_complete_identical_inputs_before_adaln() {
             0,
         )
     });
+    let pair = PackedAttention {
+        rows: 3000,
+        branches: q.branches[..2].to_vec(),
+        ..q
+    };
+    let pair_ada = PackedAdaLn { rows: 3000, ..a };
+    assert!(pair.repeated_input(&span[..2], &pair_ada));
+    assert!(!pair.repeated_input(&span[1..], &pair_ada));
+    assert!(!pair.repeated_input(&span[..1], &pair_ada));
+    assert!(!pair.repeated_input(&span[..2], &a));
     assert!(q.repeated_input(&span, &a));
     assert!(!q.repeated_input(&span[1..], &a));
     assert!(!q.repeated_input(&span, &PackedAdaLn { index: 6, ..a }));
@@ -925,6 +972,17 @@ struct Cuda {
     decoder_tf32: DecoderTf32,
     default_tf32: DecoderTf32,
     fast_decode: bool,
+    ada_decode: bool,
+    ada_three: bool,
+    ada_flash: bool,
+    ada_reference: bool,
+    ada_residual96: bool,
+    ada_encoder: bool,
+    ada_mid_matrix: bool,
+    ada_conv: bool,
+    ada_split: bool,
+    ada_point: bool,
+    ada_col: bool,
     fused_conv7: bool,
     mixed: bool,
     fp16: bool,
@@ -959,10 +1017,10 @@ macro_rules! measure {
 }
 
 macro_rules! launch {
-    ($s:expr,$name:literal,$count:expr,$($arg:expr),+ $(,)?) => {{
+    ($s:expr,$name:expr,$count:expr,$($arg:expr),+ $(,)?) => {{
         launch!(@block $s,$name,$count,256,$($arg),+);
     }};
-    (@block $s:expr,$name:literal,$count:expr,$block:expr,$($arg:expr),+ $(,)?) => {{
+    (@block $s:expr,$name:expr,$count:expr,$block:expr,$($arg:expr),+ $(,)?) => {{
         let block=$block;
         let cfg=LaunchConfig{grid_dim:(($count).div_ceil(block) as u32,1,1),block_dim:(block as u32,1,1),shared_mem_bytes:0};
         // Signatures correspond to kernels/ops.cu. All device addresses are
@@ -1145,7 +1203,9 @@ impl Cuda {
         Ok(())
     }
     fn head_layout(&self, rows: usize) -> bool {
-        self.head_kv && self.gate_kernel.is_none() && rows >= 1024
+        self.head_kv
+            && self.gate_kernel.is_none()
+            && (rows >= 1024 || self.ada_mid_matrix && matches!(rows, 375 | 750))
     }
     fn branch_attention(
         &mut self,
@@ -1166,7 +1226,9 @@ impl Cuda {
         let name = if gate.as_ref().is_some_and(|g| g.prefix.is_some()) {
             "prefix_packed_matrix_k8"
         } else if gate.is_some() && self.head_layout(rows) {
-            if packed {
+            if packed && self.ada_flash && rows == 1500 && matches!(keys, 1500 | 1610 | 1624) {
+                "ada_head_packed_matrix_k8"
+            } else if packed {
                 "head_packed_matrix_k8"
             } else {
                 "head_matrix_k8"
@@ -1174,12 +1236,16 @@ impl Cuda {
         } else if packed {
             "packed_matrix_k8"
         } else if gate.is_some() {
-            self.gate_kernel
-                .unwrap_or(if rows >= 1024 || (rows <= 256 && self.short_matrix) {
+            self.gate_kernel.unwrap_or(
+                if rows >= 1024
+                    || (rows <= 256 && self.short_matrix)
+                    || (self.ada_mid_matrix && (257..1024).contains(&rows))
+                {
                     "matrix_k8"
                 } else {
                     "gated_k8"
-                })
+                },
+            )
         } else {
             "joint_k8"
         };
@@ -1202,7 +1268,13 @@ impl Cuda {
         });
         Ok(())
     }
-    fn projection_prefix(rows: usize) -> usize {
+    fn projection_prefix(&self, rows: usize) -> usize {
+        if let Some(lt) = &self.velocity {
+            let bytes = lt.dit_workspace(rows);
+            if bytes > lt::DIT_WORKSPACE {
+                return bytes;
+            }
+        }
         if rows <= 288 {
             lt::DIT_WORKSPACE
         } else {
@@ -1212,7 +1284,7 @@ impl Cuda {
     fn projection_workspace(&mut self, rows: usize, bytes: usize) -> Result<(u64, u64)> {
         // Preserve the short DiT split-K reductions. The workspace prefix
         // is disjoint from the packed inputs and outputs during replay.
-        let prefix = Self::projection_prefix(rows);
+        let prefix = self.projection_prefix(rows);
         let base = self.workspace(bytes + prefix)?;
         Ok((base + prefix as u64, base))
     }
@@ -1244,7 +1316,21 @@ impl Cuda {
         // SDPA branches in the same slot. All addresses are 256B aligned.
         self.packed = None;
         let scratch = (4 * m + m.max(op.batch * (rows + 2 * op.max_keys))) * D * 2;
-        let (base, work) = self.projection_workspace(m, scratch)?;
+        // Per head, store 64 FP32 numerator values and four (max, sum)
+        // pairs. Never spill into the next live K/V slot or grow the
+        // existing 64 MiB allocation during capture.
+        let extra = if shared
+            && m == 3000
+            && packed_out
+            && self.prefix_k8
+            && self.head_layout(rows)
+            && scratch + rows * 20 * 72 * 4 <= 64 << 20
+        {
+            rows * 20 * 72 * 4
+        } else {
+            0
+        };
+        let (base, work) = self.projection_workspace(m, scratch + extra)?;
         let [q0, k0, v0, g0, pq] = [0, 1, 2, 3, 4].map(|i| base + i * slot);
         if let Some(ada) = ada {
             self.run_adaln(ada, pq)?;
@@ -1260,7 +1346,7 @@ impl Cuda {
         let short = self.short_qkv
             && (193..=240).contains(&m)
             && self.velocity.as_ref().is_some_and(|lt| lt.dit(m, D, D));
-        if short || (self.long_gemm && matches!(m, 1500 | 4500)) {
+        if short || (self.long_gemm && (matches!(m, 1500 | 4500) || m == 3000 && self.ada_three)) {
             let [q, k, v, g] = [q, k, v, g].map(|id| self.ptr(id, 2 * D * D));
             let (q, k, v, g) = (q?, k?, v?, g?);
             let (name, width, height) = if short {
@@ -1359,10 +1445,15 @@ impl Cuda {
                     Some(AttentionGate {
                         ptr: g0 + read,
                         packed: packed_out,
-                        // Shared raw K/V live in their third slots. FP32
-                        // numerators need two slots, lane stats less than one.
-                        prefix: (shared && packed_out && head_keys != 0 && self.prefix_k8)
-                            .then_some((k0, v0, u32::from(j != 0))),
+                        // Three branches have two spare slots before raw K/V.
+                        // For two branches append state after the whole pack.
+                        prefix: if extra != 0 {
+                            let p = base + scratch as u64;
+                            Some((p, p + (rows * D * 4) as u64, u32::from(j != 0)))
+                        } else {
+                            (shared && m == 4500 && packed_out && head_keys != 0 && self.prefix_k8)
+                                .then_some((k0, v0, u32::from(j != 0)))
+                        },
                     }),
                 )?;
                 continue;
@@ -1474,7 +1565,9 @@ impl Cuda {
         let short = self.short_swiglu
             && (65..=80).contains(&rows)
             && self.velocity.as_ref().is_some_and(|lt| lt.dit(rows, H, D));
-        let table = if short || self.fused_swiglu && matches!(rows, 1500 | 4500) {
+        let table = if short
+            || self.fused_swiglu && (matches!(rows, 1500 | 4500) || rows == 3000 && self.ada_three)
+        {
             self.silu_table()?
         } else {
             None
@@ -1515,7 +1608,10 @@ impl Cuda {
             );
         }
         if let Some(r) = residual.as_ref().filter(|r| {
-            self.long_gemm && matches!(rows, 1500 | 4500) && r.discard && r.out != weights[2]
+            self.long_gemm
+                && (matches!(rows, 1500 | 4500) || rows == 3000 && self.ada_three)
+                && r.discard
+                && r.out != weights[2]
         }) {
             return self.long_residual("long_down", rows, gate, w2, r);
         }
@@ -1544,8 +1640,15 @@ impl Cuda {
         let dst = self.fp(r.out, rows * D)?;
         let skip = self.fp(r.x, rows * D)?;
         let gate = self.fp(r.table, 72 * D)? + ((r.index + 2) * D * 4) as u64;
+        // 160 CTAs fill two waves on the 80-SM device. 3000-row
+        // measurements did not justify changing the 128-row tile.
+        let (name, height) = match (self.ada_residual96, rows, name) {
+            (true, 1500, "long_down") => ("ada_long_down96", 96),
+            (true, 1500, "long_wo") => ("ada_long_wo96", 96),
+            _ => (name, 128),
+        };
         let cfg = LaunchConfig {
-            grid_dim: ((D / 128) as u32, rows.div_ceil(128) as u32, 1),
+            grid_dim: ((D / 128) as u32, rows.div_ceil(height) as u32, 1),
             block_dim: (128, 1, 1),
             shared_mem_bytes: 0,
         };
@@ -1579,7 +1682,9 @@ impl Cuda {
             if lt.prepare_packed([rows, n, k]) {
                 measure!(
                     self,
-                    if rows >= 1500 {
+                    if n == 3680 {
+                        "lt_ada_up"
+                    } else if rows >= 1500 {
                         "lt_long_down"
                     } else {
                         "lt_short_packed"
@@ -1592,19 +1697,11 @@ impl Cuda {
                 return Ok(());
             }
         }
-        if Self::projection_prefix(rows) != 0 {
+        let prefix = self.projection_prefix(rows);
+        if prefix != 0 {
             if let Some(lt) = self.velocity.as_mut().filter(|v| v.dit(rows, n, k)) {
                 measure!(self, "packed_dit", Call::Blas, unsafe {
-                    lt.run(
-                        &self.stream,
-                        [rows, n, k],
-                        w,
-                        src,
-                        dst,
-                        0,
-                        work,
-                        lt::DIT_WORKSPACE,
-                    )?;
+                    lt.run(&self.stream, [rows, n, k], w, src, dst, 0, work, prefix)?;
                 });
                 return Ok(());
             }
@@ -1703,7 +1800,20 @@ impl Cuda {
         self.packed = None;
         let half = self.decoder_fp16;
         let bytes = if half { 2 } else { 4 };
-        let fused = snake.filter(|_| half && self.fused_conv7);
+        // Use the reduction order observed for each cuBLAS shape. The
+        // 14400x384 window uses three 896-element FP32 partial sums.
+        let tf = match (channels, rows) {
+            (96, 22528 | 33280 | 48000 | 66048) | (192, 11264 | 16640 | 24000 | 33024) => {
+                self.ada_conv
+            }
+            (384, 14400) => self.ada_split,
+            _ => false,
+        } && !half
+            && self.reference_schedule()
+            && self.decoder_tf32 == DecoderTf32::All
+            && snake.is_some()
+            && self.tf32_lt.is_none();
+        let fused = snake.filter(|_| half && self.fused_conv7 || tf);
         let temp_bytes = if fused.is_some() { 0 } else { 4 * output };
         let weights = self.workspace(bytes * (wlen + input) + temp_bytes)?;
         let packed = weights + (wlen * bytes) as u64;
@@ -1714,6 +1824,8 @@ impl Cuda {
         }
         if half {
             launch!(self, "conv7_weights_half", wlen, weights, w, wlen as u32, c);
+        } else if tf {
+            launch!(self, "conv7_weights_tf32", wlen, weights, w, wlen as u32, c);
         } else {
             launch!(self, "conv7_weights", wlen, weights, w, wlen as u32, c);
         }
@@ -1736,9 +1848,14 @@ impl Cuda {
                     dilation as u32
                 );
             } else if let Some([alpha, _]) = snake {
+                let pack = if tf {
+                    "conv7_snake_input_tf32"
+                } else {
+                    "conv7_snake_input"
+                };
                 launch!(
                     self,
-                    "conv7_snake_input",
+                    pack,
                     input,
                     packed,
                     x,
@@ -1777,10 +1894,15 @@ impl Cuda {
                     block_dim: (128, 1, 1),
                     shared_mem_bytes: 0,
                 };
-                let target = y + (start * channels * 2) as u64;
-                measure!(self, "conv7_fused_half", Call::Kernel, unsafe {
+                let target = y + (start * channels * bytes) as u64;
+                let kernel = match (tf, channels) {
+                    (true, 384) => "conv7_split_tf32",
+                    (true, _) => "conv7_fused_tf32",
+                    _ => "conv7_fused_half",
+                };
+                measure!(self, kernel, Call::Kernel, unsafe {
                     self.stream
-                        .launch_builder(&self.f["conv7_fused_half"])
+                        .launch_builder(&self.f[kernel])
                         .arg(&target)
                         .arg(&packed)
                         .arg(&weights)
@@ -2264,6 +2386,33 @@ impl Backend for Cuda {
         let skip = self.fp(x, len)?;
         let bias = self.fp(b3, channels)?;
         let c = channels as i32;
+        if self.ada_point
+            && self.reference_schedule()
+            && temp != out
+            && self.decoder_tf32 == DecoderTf32::All
+            && !self.decoder_fp16
+            && self.tf32_lt.is_none()
+            && matches!((rows, channels), (66048, 96) | (14400, 384))
+        {
+            let cfg = LaunchConfig {
+                grid_dim: (rows.div_ceil(64) as u32, (channels / 96) as u32, 1),
+                block_dim: (128, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            measure!(self, "conv1_skip_tf32", Call::Kernel, unsafe {
+                self.stream
+                    .launch_builder(&self.f["conv1_skip_tf32"])
+                    .arg(&y)
+                    .arg(&h)
+                    .arg(&w)
+                    .arg(&bias)
+                    .arg(&skip)
+                    .arg(&(rows as u32))
+                    .arg(&c)
+                    .launch(cfg)?;
+            });
+            return Ok(true);
+        }
         // Preserve the FP32 bias and skip order for both compute modes.
         let (name, compute) = if self.decoder_tf32.pointwise(channels) {
             ("conv1_tf32", CUBLAS_COMPUTE_32F_FAST_TF32)
@@ -2345,6 +2494,7 @@ impl Backend for Cuda {
     }
     fn prefer_residual7(&self) -> bool {
         self.fast_decode
+            || self.ada_decode && self.reference_schedule() && self.decoder_tf32 == DecoderTf32::All
     }
     fn reference_schedule(&self) -> bool {
         self.reference && self.mixed && !self.fp16
@@ -2421,11 +2571,32 @@ impl Backend for Cuda {
     fn prefer_masked_attention(&self) -> bool {
         self.supports_joint_k8() && std::env::var("IRO_CUDA_MASKED").as_deref() == Ok("1")
     }
+    fn prefer_reference_cfg(&self) -> bool {
+        self.ada_reference && self.supports_joint_k8()
+    }
+    fn prefer_condition_gaps(&self, later_keys: bool) -> bool {
+        self.prefer_masked_attention()
+            || later_keys
+                && self.prefer_reference_cfg()
+                && std::env::var_os("IRO_CUDA_MASKED").is_none()
+    }
     fn prefer_encoder_attention(&self) -> bool {
         self.supports_joint_k8() && std::env::var("IRO_CUDA_ENCODER_K16").as_deref() == Ok("1")
     }
     fn prefer_encoder_linear(&self) -> bool {
-        self.encoder.is_some()
+        self.encoder.is_some() && (!self.ada_encoder || self.mixed && !self.fp16)
+    }
+    fn encoder_weight_norm(&mut self, out: Id, v: Id, g: Id, rows: usize, d: usize) -> Result<()> {
+        let old = self.weight_norm;
+        if self.ada_encoder
+            && self.prefer_encoder_linear()
+            && std::env::var_os("IRO_CUDA_WEIGHT_NORM").is_none()
+        {
+            self.weight_norm = true;
+        }
+        let result = self.run(Op::WeightNorm { rows, d }, out, v, g, 0);
+        self.weight_norm = old;
+        result
     }
     fn encoder_linear(
         &mut self,
@@ -2435,6 +2606,9 @@ impl Backend for Cuda {
         bias: Id,
         shape: [usize; 3],
     ) -> Result<bool> {
+        if !self.prefer_encoder_linear() {
+            return Ok(false);
+        }
         let Some(encoder) = &self.encoder else {
             return Ok(false);
         };
@@ -2454,6 +2628,37 @@ impl Backend for Cuda {
         self.packed = None;
         if let Some(p) = &mut self.profile {
             p.tag("EncoderLinear", shape);
+        }
+        // Later strided convolutions use different FP32 K orders even
+        // with split-K disabled. Keep the channel/tap order of DACVAE.
+        if self.ada_encoder
+            && self.mixed
+            && !self.fp16
+            && m <= 7680
+            && n.is_multiple_of(64)
+            && k.is_multiple_of(16)
+            && (n >= 256 || k >= 1024)
+            && (x | w) & 15 == 0
+        {
+            let grid = size(&[m.div_ceil(32), n / 64])?;
+            let cfg = LaunchConfig {
+                grid_dim: (grid as u32, 1, 1),
+                block_dim: (128, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            measure!(self, "ada_encoder", Call::Kernel, unsafe {
+                self.stream
+                    .launch_builder(&self.f["ada_encoder"])
+                    .arg(&y)
+                    .arg(&x)
+                    .arg(&w)
+                    .arg(&bias)
+                    .arg(&(m as u32))
+                    .arg(&(n as u32))
+                    .arg(&(k as u32))
+                    .launch(cfg)?;
+            });
+            return Ok(true);
         }
         let used;
         measure!(self, "lt_encoder", Call::Blas, unsafe {
@@ -2553,7 +2758,7 @@ impl Backend for Cuda {
             }
             max_keys = max_keys.max(keys);
         }
-        let limit = ((64 << 20) - Self::projection_prefix(rows)) / (2 * 1280);
+        let limit = ((64 << 20) - self.projection_prefix(rows)) / (2 * 1280);
         if max_keys > limit || 4 * rows + rows.max(branch + 2 * max_keys) > limit {
             return Ok(false);
         }
@@ -2645,7 +2850,7 @@ impl Backend for Cuda {
     fn conv7_mono(&mut self, out: Id, x: Id, w: Id, b: Id, rows: usize) -> Result<bool> {
         let enabled = match std::env::var("IRO_MONO7") {
             Ok(value) => value == "1",
-            Err(_) => self.fast_decode,
+            Err(_) => self.prefer_residual7(),
         };
         if !enabled {
             return Ok(false);
@@ -2745,9 +2950,14 @@ impl Backend for Cuda {
                                     && !self.fp16
                                     && self.gate_kernel.is_none()
                                     && q.batch == 1
-                                    && q.rows / q.branches.len() >= 1024
+                                    && self.projection_prefix(q.rows) == 0
+                                    && (q.rows / q.branches.len() >= 1024
+                                        || self.ada_mid_matrix
+                                            && matches!(q.rows / q.branches.len(), 375 | 750))
                                     && cmds.feeds_projection(i + 2, q.out, q.rows);
-                                let shared = self.shared_qkv && q.repeated_input(span, &a);
+                                let shared = self.shared_qkv
+                                    && (q.rows == 4500 || self.ada_three)
+                                    && q.repeated_input(span, &a);
                                 self.run_qkv(q, Some(a), packed_out, shared)?;
                                 groups.next();
                                 continue;
@@ -2982,7 +3192,7 @@ impl Cuda {
                     direct && bias == 0 && self.velocity.as_ref().is_some_and(|v| v.dit(m, n, k));
                 let use_lt = direct && (rf_bias || projector) && self.velocity.is_some() || dit;
                 let capacity = if dit {
-                    lt::DIT_WORKSPACE
+                    self.velocity.as_ref().unwrap().dit_workspace(m)
                 } else {
                     lt::WORKSPACE
                 };
@@ -3034,7 +3244,8 @@ impl Cuda {
                     self.long_gemm
                         && direct
                         && bias == 0
-                        && matches!((m, n, k), (1500 | 4500, 1280, 1280))
+                        && (matches!((m, n, k), (1500 | 4500, 1280, 1280))
+                            || (m, n, k) == (3000, 1280, 1280) && self.ada_three)
                         && r.discard
                         && r.out != b
                 }) {
@@ -3279,7 +3490,8 @@ impl Cuda {
                     && groups == 1
                     && w != 0
                 {
-                    launch!(self, "layer768", rows * 256, y, x, w, rounding);
+                    let ordered = u32::from(self.ada_reference && self.reference_schedule());
+                    launch!(self, "layer768", rows * 256, y, x, w, rounding, ordered);
                 } else {
                     launch!(
                         self,
@@ -3471,19 +3683,41 @@ impl Cuda {
                     pad <= i32::MAX as usize - rows && size(&[stride])? <= i32::MAX as usize - k,
                     "invalid transpose conv stride or padding"
                 );
-                launch!(
-                    self,
-                    "col2im",
-                    len,
-                    y,
-                    x,
-                    len as u32,
-                    input as u32,
-                    channels as u32,
-                    k as u32,
-                    stride as u32,
-                    pad as u32
-                );
+                let tiled = self.ada_col
+                    && self.reference_schedule()
+                    && self.decoder_tf32 == DecoderTf32::All
+                    && matches!(
+                        (rows, input, channels, k, stride, pad),
+                        (14400, 1440, 384, 20, 10, 5) | (1440, 120, 768, 24, 12, 6)
+                    );
+                let (name, grid, threads) = if tiled {
+                    // Include the final half-stride from the last input.
+                    (
+                        "col2im_ada4",
+                        ((input + 1).div_ceil(4) as u32, channels as u32 / 32, 1),
+                        stride * 32,
+                    )
+                } else {
+                    ("col2im", (len.div_ceil(256) as u32, 1, 1), 256)
+                };
+                let cfg = LaunchConfig {
+                    grid_dim: grid,
+                    block_dim: (threads as u32, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                measure!(self, name, Call::Kernel, unsafe {
+                    self.stream
+                        .launch_builder(&self.f[name])
+                        .arg(&y)
+                        .arg(&x)
+                        .arg(&(len as u32))
+                        .arg(&(input as u32))
+                        .arg(&(channels as u32))
+                        .arg(&(k as u32))
+                        .arg(&(stride as u32))
+                        .arg(&(pad as u32))
+                        .launch(cfg)?;
+                });
             }
             Op::Transpose { rows, d } => {
                 let len = size(&[rows, d])?;

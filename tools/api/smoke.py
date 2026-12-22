@@ -14,6 +14,7 @@ p.add_argument("--exe", type=Path, default=Path("dist/irodori-both/irodori.exe")
 p.add_argument("--backend", choices=["cuda", "vulkan"], required=True)
 p.add_argument("--decoder-math", choices=["auto", "fp32", "tf32", "fp16_acc32"])
 p.add_argument("--matrix", action="store_true")
+p.add_argument("--sm89-rf", action="store_true", help="opt into the SM89 reference schedule in the isolated server")
 p.add_argument("--repeat", type=int, default=3)
 p.add_argument("--warmup", type=int, default=1)
 p.add_argument("--source", default="golden/fp32/audio.wav")
@@ -25,6 +26,10 @@ env["PATH"] = os.pathsep.join([os.path.join(env["WINDIR"], "System32"), env["WIN
 for key in list(env):
     if key.startswith(("IRO", "CUDA", "VK_", "VULKAN")):
         del env[key]
+if args.sm89_rf:
+    if args.backend != "cuda":
+        p.error("--sm89-rf requires CUDA")
+    env["IRO_CUDA_SM89_RF"] = "1"
 with socket.socket() as s:
     s.bind(("127.0.0.1", 0))
     address = "127.0.0.1:%d" % s.getsockname()[1]
@@ -67,6 +72,10 @@ try:
                         "--url", url, *options], check=True)
     run("check.py", "--repeat", str(args.repeat), "--warmup", str(args.warmup))
     snapshot = client.get(url + "/monitor", timeout=3).json()
+    if args.sm89_rf:
+        assert snapshot["last"]["reference_schedule"] is True
+        if expected == "tf32":
+            assert snapshot["last"]["decoder_tf32_scope"] == "all"
     assert snapshot["history"][-1]["id"] == snapshot["jobs_finished"]
     assert snapshot["history"][-1]["samples"] == snapshot["last"]["samples"]
     cursor = {"session": snapshot["session"], "since": snapshot["jobs_finished"]}

@@ -1,5 +1,53 @@
 # 数值回归
 
+## RTX 4080 SUPER 第四轮回放
+
+在参考项目已有的开发 Python 环境中运行，依赖 PyTorch 2.10.0+cu128、同版本 torchaudio、soundfile、NumPy、safetensors 和原项目依赖。$Ref 指向含 models 的原发行根目录，$Voice 指向已有 48 kHz 的 fp32 基准 WAV，$T 是尚不存在的本地输出根，$Exe 是固定的 CUDA 构建。需将原项目和 DACVAE 放入 PYTHONPATH，保持其内容只读。以下命令每次使用新目录。任何数值运行均不得计入性能。
+
+```powershell
+$env:PYTHONDONTWRITEBYTECODE='1'
+$env:PYTHONUTF8='1'
+$env:IRO_CUDA_SM89_RF='1'
+$common=@('--reference',$Ref,'--voice',$Voice)
+python -B tools/golden/ada_matrix.py @common --golden "$T/gold"
+python -B tools/golden/ada_matrix.py @common --golden "$T/extra" --boundaries
+python -B tools/golden/ada_matrix.py @common --golden "$T/gold" --exe $Exe --out "$T/main"
+python -B tools/golden/ada_matrix.py @common --golden "$T/extra" --boundaries --compact --exe $Exe --out "$T/edge"
+python -B tools/golden/ada_matrix.py @common --golden "$T/clone" --clone-long
+python -B tools/golden/ada_matrix.py @common --golden "$T/clone" --clone-long --compact --exe $Exe --out "$T/voice"
+python -B tools/golden/check_ada_long.py "$T/gold/long" "$T/main/long"
+$extra=@()
+foreach($s in 'standard2','standard5','standard10','standard15','standard20','standard30','standard45','standard60','long','passage','seed'){
+    $extra+=@('--also',"$T/gold/$s","$T/rf/$s","0")
+}
+python -B tools/golden/capture_rf.py --reference $Ref --base "$T/gold/standard1" --out "$T/rf/standard1" --all-steps --text-mlp --hash-only @extra
+python -B tools/golden/ada_details.py "$T/rf" "$T/main" "$T/details.csv"
+python -B tools/golden/ada_sdpa.py "$T/main/long" "$T/sdpa"
+$env:IRO_CUDA_TEST_ADA_REPLAY=(Resolve-Path "$T/sdpa").Path
+cargo test --release --locked --offline -p iro-cuda --test ada_replay -- --ignored --nocapture --test-threads=1
+foreach($s in 'caption','alternating','continuation'){
+    python -B tools/golden/ada_sdpa.py "$T/main/$s" "$T/$s" --masks "$T/gold/$s"
+    $env:IRO_CUDA_TEST_MASK=(Resolve-Path "$T/$s").Path
+    cargo test --release --locked --offline -p iro-cuda --test masked masked_k8 -- --ignored --nocapture --test-threads=1
+}
+python -B tools/golden/ada_lt.py --capture "$T/lt" --seed 74531 --all-rows
+$env:IRO_CUDA_SM89_FIXTURES=(Resolve-Path "$T/lt").Path
+cargo test --release --locked --offline -p iro-cuda --test ada_projection -- --ignored --nocapture --test-threads=1
+```
+
+`--boundaries` 使用独立的 60 秒 token 边界输入与 cfg0。仅对超长解码块保存摘要，音频、采样状态和噪声仍完整保留。`--compact` 省略辅助探针，不删常规检查点。`--review` 只读已有回放，要求同一 EXE 的 SHA256 和新输出目录。检查 128 token 的详细文本时，可不加 compact 并指定 `--cases tokens128`。复现前须核对原始权重及环境版本。第四轮参考 WAV 的 SHA256 为 `cc57ebc93761876bb341e378c0b8bd2dc6d24bbd0d5dc4b63540f8491d04a9ce`，long 和 clone60 的初始噪声均为 `0ee9cad7d3cbad7bc9223cae8fc2644cd9b064cc93b0186cc2277f8b6ea5d960`。独立验证的时长和适用范围见[数值验证](../../NUMERICAL_VALIDATION.md)。
+
+### 外部噪声复测
+
+用独立的 NumPy 2.3.5 PCG64 生成初值，按原模型的 BF16 初态舍入一次，再以小端 FP32 写出。以下命令沿用上面的 `$common`、`$T`、`$Exe` 和 RF 设置。每次只能指定一个具名用例。回放会拒绝与 Golden 初态字节不同的噪声，包含先前已验证过的其他噪声。
+
+```powershell
+python -B -c "import numpy as np,sys,torch;torch.from_numpy(np.random.Generator(np.random.PCG64(89919)).standard_normal(48000,dtype=np.float32)).bfloat16().float().numpy().tofile(sys.argv[1])" "$T/independent.f32"
+$pcg=@('--golden',"$T/independent",'--cases','long','--noise',"$T/independent.f32")
+python -B tools/golden/ada_matrix.py @common @pcg
+python -B tools/golden/ada_matrix.py @common @pcg --exe $Exe --out "$T/independent-rust" --compact
+```
+
 这些脚本只供开发验证使用。Rust 程序不调用 Python。示例路径均相对于源码根目录，假设参考项目与本项目处于同一父目录。请按实际位置调整 `$ref`，使用参考项目随附的 Python 3.11 以上环境，并先核对原始模型哈希。请单独安排 GPU 时间，避免和性能测试同时运行。
 
 ```powershell

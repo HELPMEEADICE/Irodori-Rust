@@ -1,0 +1,13 @@
+case,text_equal,text_total,rf_equal,rf_total,time_and_output_equal,time_and_output_total,trajectory_equal,trajectory_total,different
+standard1,250,250,72,72,5,5,83,83,
+standard2,250,250,72,72,5,5,83,83,
+standard5,250,250,72,72,5,5,83,83,
+standard10,250,250,72,72,5,5,83,83,
+standard15,250,250,72,72,5,5,83,83,
+standard20,250,250,72,72,5,5,83,83,
+standard30,250,250,72,72,5,5,83,83,
+standard45,250,250,72,72,5,5,83,83,
+standard60,250,250,72,72,5,5,83,83,
+long,250,250,72,72,5,5,83,83,
+passage,250,250,72,72,5,5,83,83,
+seed,250,250,72,72,5,5,83,83,

@@ -1,5 +1,38 @@
 # 第二阶段实测与瓶颈排序
 
+## SM89 第四轮生产图诊断
+
+2026-12-22，RTX 4080 SUPER SM89，WDDM 621.14，CUDA 13.3，cuBLASLt 130501。诊断用官方 long，无参考音频，60 秒、40 步、48 kHz，BF16，FP32 存储和累加，codec_math=tf32，decoder_tf32_scope=all。[Nsight Systems 明细](benchmarks/sm89-r4-profile.csv) 中 a 是冻结的第三轮 lt1，b 是 6f35abe 的 96 行投影候选。最终 35904c3 又修正了冷请求的文本 LayerNorm，正式成绩另见 [PERFORMANCE.md](PERFORMANCE.md)。
+
+在干净的 PowerShell 中使用下列命令。$Exe 指向每个固定版本，$Out 是各自的新目录。另一次独立诊断用 IRO_CUDA_EVENTS=shapes 记录 CUDA_COUNTS。两种诊断都不计入正式耗时。
+
+```powershell
+$env:IRO_CUDA_SM89_RF='1'
+$t=(Get-Content benchmarks/long.txt -Raw -Encoding UTF8).Trim()
+nsys profile --trace=cuda --cuda-graph-trace=node -o "$Out/graph" $Exe benchmark --backend cuda --seconds 60 --text $t --decoder-math tf32 --warmup 1 --runs 1
+nsys export -t sqlite -o "$Out/nodes.sqlite" "$Out/graph.nsys-rep"
+python -B benchmarks/profile-sm89.py "$A/nodes.sqlite" "$B/nodes.sqlite" "$Out/profile.csv"
+```
+
+以两次 11,520,000 字节 D2H 之间为热请求。按短符号汇总，Kernel2 包含多种库算法。表中时间是各域的累计毫秒，主机等待与 GPU 工作重叠。CUDA Events 覆盖预热和计量两次，不能与此表直接相减。
+
+| 指标 | 第三轮 | 第四轮 |
+|---|---:|---:|
+| GPU 内核调用 | 12,790 | 7,756 |
+| 内核时长之和 | 1046.91 | 829.79 |
+| cuLaunchKernel 调用及主机时间 | 6792 / 252.06 | 3344 / 133.64 |
+| cuGraphLaunch 调用及主机时间 | 37 / 2.72 | 37 / 2.01 |
+| cuStreamSynchronize 调用及主机时间 | 4 / 717.98 | 4 / 604.82 |
+| cuMemcpyDtoHAsync 主机时间 | 55.04 | 89.76 |
+| D2D 调用及字节 | 318 / 907845280 | 318 / 907845280 |
+| memset 调用及字节 | 320 / 640424 | 5 / 576164 |
+
+第三轮的 1440 次 BF16 128×128 库核占 193.72 ms，660 次头布局 K8 占 98.53 ms。第四轮 480 次 dual_swiglu、480 次 long_qkv、624 次配对注意力分别占 210.22、137.32、82.90 ms。新内核接管了部分库调用。单分支下投影 209 次 41.57→28.68 ms，输出投影 228 次 16.65→11.87 ms。解码侧 270 次常规七点卷积 72.23 ms，45 次分段卷积 29.04 ms，180 次融合点卷积 22.52 ms。两版事件诊断工作区均为 67,239,936 字节，独立于 CUDA 默认池及应用池。
+
+**流量与吞吐的口径**　Nsight Compute 报 ERR_NVGPUCTRPERM，未调整驱动权限。没有取得硬件 Tensor Core 活跃百分比、实测 DRAM 带宽或 bank conflict 计数。按 QK 与 PV 的乘加各算两次，1500 行在 1500、1610、1624 键时的有效吞吐约 84.7、85.0、89.2 TFLOP/s，分母含线上 softmax 与门控。以 24 个查询块各读一遍 KV 估算，逻辑请求分别约 195.84、209.36、211.08 MB，独立数据仅约 19.2–19.8 MB。缓存命中会改变实际流量。
+
+相对已有残差融合，315 组七点卷积以一个核代替七次 GEMM 及后续 Snake，减少 2205 次调用。按 45 个 66048×96、45 个 33024×192 和 15 个 14400×384 窗口，每窗三种膨胀率计算，少写读中间张量约 15.70 GB。点卷积另减少 180 次调用及约 8.84 GB 逻辑读写。按算子求和会重复计入不同层的同一工作区，不能据此推算峰值显存。
+
 2026-12-17，Windows x64，Rust 1.100 GNU release，RTX 5080 Laptop 16 GiB，WDDM 621.47，CUDA Toolkit 13.3。恢复点 phase2-base-71b3ee8。对照使用 PyTorch 2.10.0+cu128、cuDNN 91002。原模型、BF16 主干、FP32 DACVAE、48 kHz、40 步、线性时间表、默认独立 CFG、无参考音频、benchmarks/long.txt、60 秒固定 1500 帧、不剪尾。每条 2,880,000 样本，seed 从 42 递增。计时到同步回读音频，WAV 封装与 HTTP 单独测量。Python 允许 cuDNN TF32、matmul TF32 关，Rust FP32 解码禁用 TF32。
 
 ~~~powershell

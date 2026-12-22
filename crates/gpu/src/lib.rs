@@ -216,6 +216,14 @@ pub trait Backend {
     fn prefer_masked_attention(&self) -> bool {
         false
     }
+    fn prefer_condition_gaps(&self, _has_later_keys: bool) -> bool {
+        self.prefer_masked_attention()
+    }
+    /// Preserve the reference branch sizes in alternating CFG, and the
+    /// positions of absent conditions before caption and prefix keys.
+    fn prefer_reference_cfg(&self) -> bool {
+        false
+    }
     /// Request masked_attention with empty spans for the all-valid patch
     /// mask used by the speaker and continuation encoders.
     fn prefer_encoder_attention(&self) -> bool {
@@ -224,6 +232,10 @@ pub trait Backend {
     /// Opt in only for the FP32 reference codec, never the decoder.
     fn prefer_encoder_linear(&self) -> bool {
         false
+    }
+    /// The encoder and decoder may require different FP32 reduction orders.
+    fn encoder_weight_norm(&mut self, out: Id, v: Id, g: Id, rows: usize, d: usize) -> Result<()> {
+        self.run(Op::WeightNorm { rows, d }, out, v, g, 0)
     }
     /// Compute x[m,k] @ weight[n,k]^T + bias[n] in FP32. Returning false
     /// keeps the regular GPU linear implementation for unsupported shapes.

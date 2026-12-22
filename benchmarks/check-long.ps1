@@ -2,6 +2,8 @@
   Diagnostic only. Compare two builds of one backend using the same 60 s noise and
   reference. The production path can capture graphs. Trace mode exposes
   intermediate tensors, including every occurrence of a tiled decoder output.
+  -Sm89RF enables IRO_CUDA_SM89_RF=1 for both CUDA builds and verifies the
+  reference schedule on both paths. Auto decoding then expects TF32 by default.
 #>
 [CmdletBinding()]
 param(
@@ -13,10 +15,13 @@ param(
     [string]$Models=$env:IRODORI_MODELS,
     [ValidateSet('cuda','vulkan')][string]$Backend='cuda',
     [ValidateSet('auto','tf32','fp32','fp16_acc32')][string]$DecoderMath='auto',
-    [ValidateSet('tf32','fp32','fp16_acc32')][string]$ExpectedAuto='fp16_acc32'
+    [ValidateSet('tf32','fp32','fp16_acc32')][string]$ExpectedAuto='fp16_acc32',
+    [switch]$Sm89RF
 )
 $ErrorActionPreference='Stop'
 $Backend=$Backend.ToLowerInvariant()
+if ($Sm89RF -and $Backend -ne 'cuda') { throw '-Sm89RF requires CUDA' }
+if ($Sm89RF -and -not $PSBoundParameters.ContainsKey('ExpectedAuto')) { $ExpectedAuto='tf32' }
 $expected=if ($DecoderMath -eq 'auto') { $ExpectedAuto } else { $DecoderMath }
 if ($expected -eq 'tf32' -and $Backend -ne 'cuda') { throw 'TF32 requires CUDA' }
 $scope=if ($expected -eq 'tf32') { 'all' } else { 'off' }
@@ -31,6 +36,9 @@ function Confirm-Mode($run) {
         $run.codec -ne 'fp32' -or $run.codec_math -ne $expected -or $run.decoder_tf32_scope -ne $scope -or
         $run.sample_rate -ne 48000 -or $run.last.samples -ne 2880000 -or $run.last.frames -ne 1500 -or
         $run.last.steps -ne 40 -or $run.last.seed -ne 42) { throw 'Unexpected long case metadata' }
+    if ($Sm89RF -and ($run.last.reference_schedule -isnot [bool] -or !$run.last.reference_schedule)) {
+        throw 'SM89 RF reference schedule was not active'
+    }
 }
 $paths=[ordered]@{base=(Resolve-Path -LiteralPath $Base).Path;candidate=(Resolve-Path -LiteralPath $Exe).Path}
 $files=[ordered]@{voice=$Voice;noise=$Noise;text="$PSScriptRoot/long.txt"}
@@ -55,15 +63,19 @@ foreach ($id in $paths.Keys) {
     $binary=$paths[$id]
     $dst="$Out/$id"
     New-Item -ItemType Directory -Path "$dst/trace" | Out-Null
-    & $binary benchmark @common --warmup 0 --runs 1 --verify-hashes > "$dst/production.jsonl" 2> "$dst/production.log"
-    if ($LASTEXITCODE) { throw "$id production run failed" }
     try {
+        if ($Sm89RF) { $env:IRO_CUDA_SM89_RF='1' }
+        & $binary benchmark @common --warmup 0 --runs 1 --verify-hashes > "$dst/production.jsonl" 2> "$dst/production.log"
+        if ($LASTEXITCODE) { throw "$id production run failed" }
+        $prod=Get-Content "$dst/production.jsonl" | ConvertFrom-Json | Where-Object last
+        Confirm-Mode $prod
         $env:IRO_TRACE_HASHES='1'
         & $binary synthesize @common --steps 40 --no-trim --trace "$dst/trace" --output "$dst/trace.wav" > "$dst/stats.json" 2> "$dst/trace.log"
         if ($LASTEXITCODE) { throw "$id trace failed" }
-    } finally { $env:IRO_TRACE_HASHES=$null }
-    $prod=Get-Content "$dst/production.jsonl" | ConvertFrom-Json | Where-Object last
-    Confirm-Mode $prod
+    } finally {
+        $env:IRO_TRACE_HASHES=$null
+        if ($Sm89RF) { $env:IRO_CUDA_SM89_RF=$null }
+    }
     Confirm-Mode (Get-Content "$dst/stats.json" -Raw | ConvertFrom-Json)
     $entries=@(Get-Content "$dst/trace.log" | Where-Object {$_ -match '^trace_sha256 '})
     $latest=@{}

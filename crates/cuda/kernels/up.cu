@@ -1,8 +1,9 @@
 #if __CUDA_ARCH__ >= 800
-// One CTA computes 128 rows by 128 output channels, four 64x64 warps.
+// One CTA computes 128 (or 96) rows by 128 output channels in four warps.
 // Each of the three K32 stages holds X and W in 16-byte chunks.
+template<int Fragments>
 struct UpStage {
-    uint4 x[128][4], w[128][4];
+    uint4 x[32*Fragments][4], w[128][4];
 };
 
 // An eight-row ldmatrix group spans all eight bank groups. The same
@@ -11,11 +12,12 @@ __device__ __forceinline__ int up_slot(int row,int chunk_id) {
     return chunk_id ^ ((row >> 1) & 3);
 }
 
+template<int Fragments>
 struct UpSource {
-    const unsigned short *p[4];
+    const unsigned short *p[Fragments];
     __device__ __forceinline__ void init(const unsigned short *src,int base,int limit,int width) {
         #pragma unroll
-        for(int i=0;i<4;i++) {
+        for(int i=0;i<Fragments;i++) {
             int row=base+i*32+threadIdx.x/4;
             p[i]=src+(row<limit ? row : 0)*width+threadIdx.x%4*8;
             // Hoist the 64-bit source address out of the K loop.
@@ -38,14 +40,14 @@ struct UpSource {
         int r=threadIdx.x/4;
         unsigned dst=(unsigned)__cvta_generic_to_shared(&tile[r][up_slot(r,threadIdx.x%4)]);
         #pragma unroll
-        for(int i=0;i<4;i++)
+        for(int i=0;i<Fragments;i++)
             asm volatile("cp.async.cg.shared.global [%0],[%1],16;"
                          :: "r"(dst+2048*i),"l"(p[i]+k) : "memory");
     }
 };
 
-template<bool Weight=false>
-__device__ __forceinline__ void up_load(unsigned frag[4][4],
+template<bool Weight=false,int Fragments>
+__device__ __forceinline__ void up_load(unsigned (&frag)[Fragments][4],
         const uint4 tile[][4],int first,int half_k) {
     // X and W consume K in the same order but have different register
     // layouts. Make the two K8 fragments of each W row consecutive.
@@ -53,7 +55,7 @@ __device__ __forceinline__ void up_load(unsigned frag[4][4],
     int chunk_id=half_k*2+(Weight ? (lane/8)%2 : lane/16);
     int row=Weight ? lane%8+8*(lane/16) : lane%16;
     #pragma unroll
-    for(int i=0;i<4;i++) {
+    for(int i=0;i<Fragments;i++) {
         int r=first+i*16+row;
         load_k8_tiles<false>(frag[i],(const unsigned*)&tile[r][up_slot(r,chunk_id)]);
     }
@@ -62,11 +64,12 @@ __device__ __forceinline__ void up_load(unsigned frag[4][4],
 // The packed square, gate, up and down projections all use the same K16
 // contraction order. Each caller supplies its own epilogue and reuses the
 // shared staging space after all asynchronous copies have been consumed.
-template<int K,int N,bool Dual=false>
-__device__ __forceinline__ void up_product(float (&acc)[4][8][4],UpStage *stages,
+template<int K,int N,bool Dual=false,int Fragments>
+__device__ __forceinline__ void up_product(float (&acc)[Fragments][8][4],UpStage<Fragments> *stages,
         const unsigned short *x,const unsigned short *w,int rows,
         int m,int n,int wm,int wn,const unsigned short *w3=nullptr) {
-    UpSource xs, ws;
+    UpSource<Fragments> xs;
+    UpSource<4> ws;
     xs.init(x,m,rows,K);
     if(Dual) ws.init_dual(w,w3,n);
     else ws.init(w,n,N,K);
@@ -77,7 +80,7 @@ __device__ __forceinline__ void up_product(float (&acc)[4][8][4],UpStage *stages
         asm volatile("cp.async.commit_group;" ::: "memory");
     }
 
-    unsigned aa[4][4],bb[4][4],a1[4][4],b1[4][4];
+    unsigned aa[Fragments][4],bb[4][4],a1[Fragments][4],b1[4][4];
     asm volatile("cp.async.wait_group 1;" ::: "memory");
     __syncthreads();
     up_load(aa,stages[0].x,wm,0);
@@ -85,7 +88,7 @@ __device__ __forceinline__ void up_product(float (&acc)[4][8][4],UpStage *stages
     int read=0;
     #pragma unroll 1
     for(int s=0;s<K/32;s++) {
-        UpStage &cur=stages[read], &next=stages[read==0 ? 2 : read-1];
+        UpStage<Fragments> &cur=stages[read], &next=stages[read==0 ? 2 : read-1];
         read=read==2 ? 0 : read+1;
         if(s<K/32-2) {
             xs.copy(next.x,(s+2)*32);
@@ -94,7 +97,7 @@ __device__ __forceinline__ void up_product(float (&acc)[4][8][4],UpStage *stages
         up_load(a1,cur.x,wm,1);
         up_load<true>(b1,cur.w,wn,1);
         #pragma unroll
-        for(int i=0;i<4;i++) {
+        for(int i=0;i<Fragments;i++) {
             #pragma unroll
             for(int j=0;j<8;j++) mma<false>(acc[i][j],aa[i],bb[j/2][(j%2)*2],bb[j/2][(j%2)*2+1]);
         }
@@ -105,7 +108,7 @@ __device__ __forceinline__ void up_product(float (&acc)[4][8][4],UpStage *stages
             up_load<true>(bb,stages[read].w,wn,0);
         }
         #pragma unroll
-        for(int i=0;i<4;i++) {
+        for(int i=0;i<Fragments;i++) {
             #pragma unroll
             for(int j=0;j<8;j++) mma<false>(acc[i][j],a1[i],b1[j/2][(j%2)*2],b1[j/2][(j%2)*2+1]);
         }
@@ -115,7 +118,7 @@ __device__ __forceinline__ void up_product(float (&acc)[4][8][4],UpStage *stages
 extern "C" __global__ void __launch_bounds__(128)
 dual_swiglu(unsigned short *out,const unsigned short *x,const unsigned short *w1,
             const unsigned short *w3,int rows,const unsigned short *lut) {
-    __shared__ UpStage tmp[3];
+    __shared__ UpStage<4> tmp[3];
     // Both grids have 58 column tiles and a multiple of six row tiles
     // (12 or 36). Reuse the same two weight panels across each group.
     int id=58*(blockIdx.y%6)+blockIdx.x;
@@ -154,25 +157,27 @@ dual_swiglu(unsigned short *out,const unsigned short *x,const unsigned short *w1
 // the MLP down projection can consume the rounded product in the same CTA.
 namespace long_proj {
 using bf=unsigned short;
-template<bool Residual,int K=1280>
+template<bool Residual,int K=1280,int Height=128>
 __device__ __forceinline__ void project(bf *packed,float *out,const bf *x,const bf *w,
                                          const float *skip,const float *gate,int rows) {
+    static_assert(Height==96 || Height==128, "expected complete 32-row groups");
+    constexpr int fragments=Height/32;
     union Temporary {
-        UpStage stages[3];
-        unsigned pairs[128][64];
+        UpStage<fragments> stages[3];
+        unsigned pairs[Height][64];
     };
     __shared__ Temporary tmp;
-    int m=128*blockIdx.y,n=128*blockIdx.x;
+    int m=Height*blockIdx.y,n=128*blockIdx.x;
     int warp=threadIdx.x/32,lane=threadIdx.x%32;
-    int wm=64*(warp/2),wn=64*(warp%2);
-    float acc[4][8][4]={};
+    int wm=(Height/2)*(warp/2),wn=64*(warp%2);
+    float acc[fragments][8][4]={};
     up_product<K,1280>(acc,tmp.stages,x,w,rows,m,n,wm,wn);
 
     // Both consumers need the same rounded BF16 values. Transpose the
     // lane ownership in shared memory for coalesced epilogue accesses.
     __syncthreads();
     #pragma unroll
-    for(int i=0;i<4;i++) {
+    for(int i=0;i<fragments;i++) {
         #pragma unroll
         for(int j=0;j<8;j++) {
             #pragma unroll
@@ -188,7 +193,7 @@ __device__ __forceinline__ void project(bf *packed,float *out,const bf *x,const 
     if(!Residual) {
         int c=threadIdx.x%16;
         #pragma unroll
-        for(int i=0;i<128;i+=8) {
+        for(int i=0;i<Height;i+=8) {
             int r=threadIdx.x/16+i;
             if(m+r<rows)
                 *(uint4*)(packed+(m+r)*1280+n+c*8)=*(uint4*)&tmp.pairs[r][4*(c^(r%8))];
@@ -201,7 +206,7 @@ __device__ __forceinline__ void project(bf *packed,float *out,const bf *x,const 
         // Start several independent skip loads before consuming the first
         // one. The scratch tile already holds the rounded matrix product.
         #pragma unroll 1
-        for(int i=0;i<128;i+=4*Batch) {
+        for(int i=0;i<Height;i+=4*Batch) {
             float4 cached[Batch];
             int first=threadIdx.x/32+i;
             #pragma unroll
@@ -244,5 +249,18 @@ extern "C" __global__ void __launch_bounds__(128)
 long_down(float *out,const unsigned short *x,const unsigned short *w,
           const float *skip,const float *gate,int rows) {
     long_proj::project<true,3680>(nullptr,out,x,w,skip,gate,rows);
+}
+
+// 1500 / 3000 rows produce 160 / 320 CTAs on the 80-SM Ada device.
+// Each warp computes 48x64 outputs in the original K16 contraction order.
+extern "C" __global__ void __launch_bounds__(128)
+ada_long_wo96(float *out,const unsigned short *x,const unsigned short *w,
+              const float *skip,const float *gate,int rows) {
+    long_proj::project<true,1280,96>(nullptr,out,x,w,skip,gate,rows);
+}
+extern "C" __global__ void __launch_bounds__(128)
+ada_long_down96(float *out,const unsigned short *x,const unsigned short *w,
+                const float *skip,const float *gate,int rows) {
+    long_proj::project<true,3680,96>(nullptr,out,x,w,skip,gate,rows);
 }
 #endif

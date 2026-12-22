@@ -39,6 +39,8 @@ group.add_argument("--ref-normalize-db",type=float)
 parser.set_defaults(ref_normalize_db=-16.)
 parser.add_argument("--noise", type=Path)
 parser.add_argument("--trim-tail", action="store_true")
+parser.add_argument("--digest-decoder", action="store_true",
+                    help="hash but do not store full decoder block tensors for long, windowed comparisons")
 parser.add_argument("--no-tf32", action="store_true",help="Disable TF32 in cuBLAS and cuDNN")
 if sys.argv[1:2] == ["--batch"] and len(sys.argv) == 3:
     jobs = [parser.parse_args(row) for row in json.loads(Path(sys.argv[2]).read_text("utf8"))]
@@ -94,7 +96,8 @@ def capture_job(args, stack):
         arr = x.detach().float().cpu().contiguous().numpy()
         if not np.isfinite(arr).all():
             raise ValueError(f"nonfinite tensor {key}")
-        arr.tofile(args.out / f"{key}.f32")
+        if not (args.digest_decoder and key.startswith("decoder_")):
+            arr.tofile(args.out / f"{key}.f32")
         manifest["tensors"][key] = {"shape":list(arr.shape),"dtype":str(x.dtype),
                                     "sha256":hashlib.sha256(arr.tobytes()).hexdigest()}
 

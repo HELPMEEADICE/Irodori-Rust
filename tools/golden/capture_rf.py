@@ -14,6 +14,7 @@ def main():
     parser.add_argument("--reference", required=True, type=Path)
     parser.add_argument("--base", required=True, type=Path, help="existing capture.py output")
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--hash-only", action="store_true", help="keep tensor shapes and SHA256 only")
     parser.add_argument("--text-mlp", action="store_true", help="also record each ModernBERT MLP")
     parser.add_argument("--step", type=int, default=0, help="zero-based RF step for block and SDPA traces")
     parser.add_argument("--all-steps", action="store_true", help="also save every RF input, velocity and CFG batch")
@@ -47,7 +48,7 @@ def main():
             if "input_sha256" in base and hashlib.sha256(Path(opts["continuation_wav"]).read_bytes()).hexdigest() != base["input_sha256"]:
                 parser.error("changed continuation audio")
         jobs.append((base, argparse.Namespace(out=dest, step=int(step), rf_mlp=args.rf_mlp,
-                                               text_mlp=args.text_mlp, blocks=args.blocks, all_steps=args.all_steps)))
+                                               hash_only=args.hash_only, text_mlp=args.text_mlp, blocks=args.blocks, all_steps=args.all_steps)))
     if len({base["args"]["precision"] for base, _ in jobs}) != 1:
         parser.error("all captures must use the same precision")
     sys.dont_write_bytecode = True
@@ -91,7 +92,8 @@ def capture(rt, base, args, stack):
         else:
             if not torch.isfinite(torch.from_numpy(array)).all():
                 raise ValueError(f"nonfinite tensor {name}")
-            array.tofile(args.out / (name + ".f32"))
+            if not args.hash_only:
+                array.tofile(args.out / (name + ".f32"))
         tensors[name] = dict(sha256=digest, shape=list(array.shape), dtype=str(tensor.dtype))
 
     timesteps, times, mods = [], [], []
@@ -106,9 +108,10 @@ def capture(rt, base, args, stack):
         nonlocal text_layers, rf_layers, skip_text
         y = sdpa(query, key, value, attn_mask, *a, **kw)
         if query.shape[1] == 20 and len(times) == args.step + 1 and rf_layers < args.blocks:
-            # RF uses an additive mask with inactive placeholder conditions.
-            # Compact only the fully masked keys, preserving the active order.
-            valid = attn_mask[0, 0, 0] == 0
+            # PyTorch SDPA accepts both boolean keep masks and additive
+            # masks with zero for valid keys. Compact in the original order.
+            mask = attn_mask[0, 0, 0]
+            valid = mask if mask.dtype == torch.bool else mask == 0
             prefix, i = "attn", rf_layers
             if continuation:
                 # The real masked call has a hole before the prefix. Re-evaluate
@@ -117,7 +120,7 @@ def capture(rt, base, args, stack):
                 dense = sdpa(query[:1], key[:1], value[:1], attn_mask[:1], *a, **kw)
                 k, v = (t[:1].transpose(1, 2)[:, valid].transpose(1, 2) for t in (key, value))
                 size = k.shape[2]
-                bias = attn_mask.new_zeros((1, 1, 1, (size + 7) // 8 * 8))[..., :size]
+                bias = attn_mask.new_full((1, 1, 1, (size + 7) // 8 * 8), mask.dtype == torch.bool)[..., :size]
                 compact = sdpa(query[:1], k, v, bias, *a, **kw)
                 save(f"attn_valid_{i}", valid)
                 save(f"attn_dense_y_{i}", dense[0].transpose(0, 1))
@@ -285,7 +288,13 @@ def capture(rt, base, args, stack):
     if args.step or "time" not in base["tensors"]:
         save("time", times[args.step], selected_step=True)
     save("time_table", torch.stack(times))
-    save("modulations", torch.stack(mods).view(40, 72, 1280).transpose(0, 1))
+    table = torch.stack(mods).view(40, 72, 1280).transpose(0, 1)
+    save("modulations", table)
+    if args.hash_only:
+        # Rust stores the effective scale used in the forward method.
+        applied = table.clone()
+        applied[1::3] = 1.0 + applied[1::3]
+        save("modulations_applied", applied)
     (args.out / "manifest.json").write_text(json.dumps(dict(tensors=tensors,
         cfg_rows=cfg_rows, blocks=args.blocks,
         step=args.step, rf_mlp=args.rf_mlp, torch=torch.__version__, precision=opts["precision"]), indent=2), "utf8")

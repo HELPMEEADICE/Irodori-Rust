@@ -235,7 +235,8 @@ impl Device {
         x = self.norm(&x, &format!("{name}_norm"), false)?;
         if name == "speaker" {
             let summary = if self.dtype() == "bf16"
-                && std::env::var("IRO_SPEAKER_MEAN").as_deref() == Ok("1")
+                && std::env::var("IRO_SPEAKER_MEAN")
+                    .map_or_else(|_| self.prefer_reference_cfg(), |v| v == "1")
             {
                 self.op(
                     1,

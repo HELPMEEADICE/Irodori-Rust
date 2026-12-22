@@ -1,6 +1,9 @@
 //! Experimental cuBLASLt BF16 velocity and DiT projections. Reuse the backend
 //! scratch instead of allocating another persistent library workspace.
 use anyhow::{ensure, Result};
+use cudarc::cublaslt::sys::cublasLtReductionScheme_t::{
+    CUBLASLT_REDUCTION_SCHEME_INPLACE as INPLACE, CUBLASLT_REDUCTION_SCHEME_OUTPUT_TYPE as OUTPUT,
+};
 use cudarc::cublaslt::{result as lt, sys::*};
 use cudarc::driver::CudaStream;
 use std::ptr::from_ref;
@@ -16,6 +19,50 @@ struct Config {
     tile: cublasLtMatmulTile_t,
     stages: cublasLtMatmulStages_t,
     splits: u32,
+    reduction: cublasLtReductionScheme_t,
+    swizzle: u32,
+}
+
+// PyTorch 2.10 + cu128, RTX 4080 SUPER, contiguous BF16 F.linear.
+// Native 13.5 GEMM matched all tested bias-free shapes except the 577..640
+// DiT down projection. Do not import SM120 split-K plans here (ada_lt.py).
+fn ada_projection([rows, n, k]: [usize; 3]) -> Option<Config> {
+    use cublasLtMatmulStages_t::*;
+    use cublasLtMatmulTile_t::*;
+    match (rows, n, k) {
+        (577..=640, 1280, 3680) => Some(Config {
+            algorithm: 6,
+            custom: 0,
+            tile: CUBLASLT_MATMUL_TILE_256x128,
+            stages: CUBLASLT_MATMUL_STAGES_32x3,
+            splits: 3,
+            reduction: OUTPUT,
+            swizzle: 1,
+        }),
+        (97..=109, 512, 1024) => Some(Config {
+            algorithm: 6,
+            custom: 0,
+            tile: CUBLASLT_MATMUL_TILE_64x64,
+            stages: CUBLASLT_MATMUL_STAGES_64x5,
+            splits: 5,
+            reduction: OUTPUT,
+            swizzle: 1,
+        }),
+        (52..=576, 32, 1280) => Some(Config {
+            algorithm: 21,
+            custom: 0,
+            tile: CUBLASLT_MATMUL_TILE_32x32,
+            stages: CUBLASLT_MATMUL_STAGES_128x1,
+            splits: if matches!(rows, 257..=320 | 488..=576) {
+                8
+            } else {
+                9
+            },
+            reduction: OUTPUT,
+            swizzle: 0,
+        }),
+        _ => None,
+    }
 }
 
 fn projection(rows: usize, n: usize, k: usize, short: bool) -> Option<Config> {
@@ -136,6 +183,8 @@ fn projection(rows: usize, n: usize, k: usize, short: bool) -> Option<Config> {
         tile,
         stages,
         splits,
+        reduction: OUTPUT,
+        swizzle: 0,
     })
 }
 
@@ -637,6 +686,30 @@ impl AdaProjection {
     }
 }
 
+// Only shapes measured by ada_bf16_candidates against native BF16 output.
+// Both SwiGLU projections consume the same packed X and need no Lt workspace.
+fn ada_up_config([rows, n, k]: [usize; 3]) -> Option<Config> {
+    use cublasLtMatmulStages_t::*;
+    use cublasLtMatmulTile_t::*;
+    let (algorithm, tile, stages) = match (rows, n, k) {
+        (150 | 375, 3680, 1280) => (21, CUBLASLT_MATMUL_TILE_64x64, CUBLASLT_MATMUL_STAGES_32x6),
+        (200 | 225 | 250, 3680, 1280) => {
+            (6, CUBLASLT_MATMUL_TILE_128x128, CUBLASLT_MATMUL_STAGES_64x3)
+        }
+        (3000, 3680, 1280) => (5, CUBLASLT_MATMUL_TILE_128x128, CUBLASLT_MATMUL_STAGES_32x1),
+        _ => return None,
+    };
+    Some(Config {
+        algorithm,
+        tile,
+        stages,
+        custom: 0,
+        splits: 0,
+        reduction: OUTPUT,
+        swizzle: 0,
+    })
+}
+
 // SM120 BF16 only. Preserve every split-K plan: the 150-row down
 // projection in particular must still reduce four rounded partials.
 fn packed_config([rows, n, k]: [usize; 3]) -> Option<Config> {
@@ -675,6 +748,8 @@ fn packed_config([rows, n, k]: [usize; 3]) -> Option<Config> {
         stages,
         custom,
         splits: 0,
+        reduction: OUTPUT,
+        swizzle: 0,
     })
 }
 
@@ -683,6 +758,8 @@ pub struct Velocity {
     // Keep these few shapes separate from the ordinary workspace plans.
     plans: std::collections::HashMap<(usize, usize, usize), Plan>,
     ada: bool,
+    ada_r4: bool,
+    ada_up: bool,
     short_packed: bool,
     long_down: bool,
     dit: bool,
@@ -738,15 +815,14 @@ impl Velocity {
             if config.custom != 0 {
                 set(CUBLASLT_ALGO_CONFIG_CUSTOM_OPTION, config.custom)?;
             }
+            if config.swizzle != 0 {
+                set(CUBLASLT_ALGO_CONFIG_CTA_SWIZZLING, config.swizzle)?;
+            }
             if config.splits > 0 {
                 set(CUBLASLT_ALGO_CONFIG_SPLITK_NUM, config.splits)?;
                 set(
                     CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME,
-                    if self.ada && config.algorithm == 6 {
-                        cublasLtReductionScheme_t::CUBLASLT_REDUCTION_SCHEME_INPLACE as u32
-                    } else {
-                        cublasLtReductionScheme_t::CUBLASLT_REDUCTION_SCHEME_OUTPUT_TYPE as u32
-                    },
+                    config.reduction as u32,
                 )?;
             }
             cublasLtMatmulAlgoCheck(
@@ -771,6 +847,9 @@ impl Velocity {
     }
 
     pub fn deferred_bias(&self, rows: usize) -> bool {
+        if self.ada_r4 {
+            return ada_projection([rows, 32, 1280]).is_some();
+        }
         // cuBLASLt 12.8 on SM120, W[32,1280], 1 MiB, BF16 epilogue:
         // a sweep over M=1..768 shows a contiguous split-K interval.
         // Both reported split counts (8/9) reduce 192-wide BF16 partials.
@@ -779,11 +858,34 @@ impl Velocity {
     }
 
     pub fn dit(&self, m: usize, n: usize, k: usize) -> bool {
+        if self.ada_r4 {
+            return n != 32 && ada_projection([m, n, k]).is_some();
+        }
         self.dit
             && self.reference
             && (self.text || (n >= 1280 && k >= 1280))
             && (self.prefix || (n != 1996 && k != 1996))
             && projection(m, n, k, self.short).is_some()
+    }
+
+    pub fn with_ada_r4(mut self, tuned: bool) -> Self {
+        self.ada_r4 = self.ada
+            && tuned
+            && self.reference
+            && self.text
+            && std::env::var("IRO_CUDA_SM89_PROJECTIONS").as_deref() != Ok("0");
+        self.ada_up = self.ada_r4 && std::env::var("IRO_CUDA_SM89_UP").as_deref() != Ok("0");
+        self
+    }
+
+    pub fn dit_workspace(&self, rows: usize) -> usize {
+        // 3 BF16 partials, up to 640 * 1280 * 3 * 2 bytes. Keep this
+        // prefix disjoint from packed X and Y at all graph replays.
+        if self.ada_r4 && (577..=640).contains(&rows) {
+            5 << 20
+        } else {
+            DIT_WORKSPACE
+        }
     }
 
     pub fn new(reference: bool, mode: &str, ada: bool) -> Result<Self> {
@@ -799,25 +901,36 @@ impl Velocity {
             handle: Handle(lt::create_handle()?),
             reference,
             ada,
+            ada_r4: false,
+            ada_up: false,
         })
+    }
+
+    fn packed_plan(&self, shape: [usize; 3]) -> Option<Config> {
+        if self.ada_r4 {
+            return self.ada_up.then(|| ada_up_config(shape)).flatten();
+        }
+        let enabled = if shape[0] <= 150 {
+            self.short_packed && !self.short
+        } else {
+            self.long_down
+        };
+        enabled.then(|| packed_config(shape)).flatten()
     }
 
     // Only use the measured zero-workspace algorithm. If it isn't available,
     // keep the caller's original cuBLAS GEMM rather than an arbitrary Lt plan.
     pub fn prepare_packed(&mut self, shape: [usize; 3]) -> bool {
         let [rows, n, k] = shape;
-        let enabled = if rows <= 150 {
-            self.short_packed && !self.short
-        } else {
-            self.long_down
-        };
-        if !self.reference || !self.dit || !enabled || packed_config(shape).is_none() {
+        if !self.reference || !self.dit || self.packed_plan(shape).is_none() {
             return false;
         }
         let key = (n, k, rows);
         if !self.plans.contains_key(&key) {
             let Ok(plan) = self.prepare(shape, 0, 0) else {
-                if rows <= 150 {
+                if self.ada_r4 {
+                    self.ada_up = false;
+                } else if rows <= 150 {
                     self.short_packed = false;
                 } else {
                     self.long_down = false;
@@ -897,20 +1010,26 @@ impl Velocity {
             heuristic.algo
         };
         let algo = if workspace == 0 {
-            let config = packed_config([rows, n, k])
+            let config = self
+                .packed_plan([rows, n, k])
                 .ok_or_else(|| anyhow::anyhow!("unsupported packed projection"))?;
             self.candidate(&desc, &w, &x, &y, config, 0)?
         } else if self.reference {
             use cublasLtMatmulStages_t::*;
             // SM89 torch 2.10 cu128 uses two in-place partials for this
             // ModernBERT down projection (probe_text.py).
-            let config = if self.ada && matches!((rows, n, k), (97..=128, 768, 3072)) {
+            let config = if let Some(config) = ada_projection([rows, n, k]).filter(|_| self.ada_r4)
+            {
+                config
+            } else if self.ada && matches!((rows, n, k), (97..=128, 768, 3072)) {
                 Config {
                     custom: 0,
                     algorithm: 6,
                     tile: cublasLtMatmulTile_t::CUBLASLT_MATMUL_TILE_64x64,
                     stages: CUBLASLT_MATMUL_STAGES_64x5,
                     splits: 2,
+                    reduction: INPLACE,
+                    swizzle: 0,
                 }
             } else if n != 32 {
                 projection(rows, n, k, self.short).unwrap()
@@ -925,6 +1044,8 @@ impl Velocity {
                         CUBLASLT_MATMUL_STAGES_128x2
                     },
                     splits: if split { 9 } else { 0 },
+                    reduction: OUTPUT,
+                    swizzle: 0,
                 }
             };
             self.candidate(&desc, &w, &x, &y, config, workspace)
@@ -991,21 +1112,5 @@ impl Velocity {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn packed_plans_preserve_reference_splits() {
-        for rows in 1..=4500 {
-            for (n, k) in [(1280, 1280), (1280, 3680), (3680, 1280)] {
-                if let Some(c) = packed_config([rows, n, k]) {
-                    assert_eq!(c.splits, 0);
-                    assert!(projection(rows, n, k, false).is_none_or(|p| p.splits == 0));
-                    assert_eq!(c.algorithm == 67, c.custom != 0);
-                }
-            }
-        }
-        assert!(packed_config([150, 1280, 3680]).is_none());
-        assert_eq!(projection(150, 1280, 3680, false).unwrap().splits, 4);
-    }
-}
+#[path = "lt_tests.rs"]
+mod tests;

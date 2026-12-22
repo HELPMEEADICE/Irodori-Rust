@@ -12,6 +12,7 @@ fn main() {
     println!("cargo:rerun-if-changed=kernels/flash.cu");
     println!("cargo:rerun-if-changed=kernels/up.cu");
     println!("cargo:rerun-if-changed=kernels/conv7.cu");
+    println!("cargo:rerun-if-changed=kernels/ada_encoder.cu");
     println!("cargo:rerun-if-changed=kernels/short.cu");
     if env::var("IRO_CUDA_EMBED_PTX").as_deref() != Ok("1") {
         return;
@@ -27,6 +28,8 @@ fn main() {
                 include_str!("kernels/up.cu"),
                 "\n",
                 include_str!("kernels/conv7.cu"),
+                "\n",
+                include_str!("kernels/ada_encoder.cu"),
                 "\n",
                 include_str!("kernels/short.cu")
             ),
