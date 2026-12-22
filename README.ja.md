@@ -152,7 +152,7 @@ Invoke-RestMethod http://127.0.0.1:9880/healthz
 
 - **デフォルト設定：** メインモデル BF16、コーデック重み FP32、デコーダ演算 `auto`、RF 40 ステップ、独立 CFG、線形スケジュール、48 kHz モノラル出力（25 フレーム/秒、1 セグメント最大 60 秒）。
 - **自動混合精度デコード（`--decoder-math auto`）：**
-  - 対応する **CUDA**（cuBLASLt HMMA 検証を通過した SM 12.0）および **Vulkan**（FP16 協調行列対応の検証済みデバイス）では、BF16 実行時に DACVAE デコードで `fp16_acc32`（FP16 乗算・FP32 累算）を自動選択します。
+  - 対応する **CUDA**（cuBLASLt HMMA 検証を通過した SM 12.0 または RTX 4080 SUPER [SM89, cuBLASLt 130501]）および **Vulkan**（FP16 協調行列対応の検証済みデバイス）では、BF16 実行時に DACVAE デコードで `fp16_acc32`（FP16 乗算・FP32 累算）を自動選択します。
   - 非対応環境では CUDA は `tf32`（対応時）または `fp32`、Vulkan は `fp32` にフォールバックします。
   - 厳密な FP32 デコードが必要な場合は `--decoder-math fp32`、メインモデルも含め完全 FP32 にする場合はさらに `--dtype fp32` を指定してください。
   - 優先順位：CLI 引数 > 環境変数 `IRO_CUDA_TF32=0/1` > `config.yaml`。実際に採用されたモードは起動ログや `/healthz` の `codec_math` で確認できます。

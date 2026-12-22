@@ -248,8 +248,7 @@ impl Decoder {
         } else {
             cublasComputeType_t::CUBLAS_COMPUTE_32F_FAST_TF32
         };
-        // CUDA 13.3 / SM120: common algorithm in the six measured
-        // shapes. Validate both arithmetic and layout before execution.
+        // Validate both arithmetic and layout before execution.
         let algo = unsafe {
             cublasLtMatmulAlgoInit(
                 handle.0,
@@ -318,6 +317,20 @@ impl Decoder {
             decoder.prepare([256, 96, 672, 672])?;
         }
         Ok(decoder)
+    }
+
+    // Test Ada's remaining output strides, including single-row tails,
+    // without changing the capability requirements on Blackwell.
+    pub fn check_ada_layouts(&self) -> Result<()> {
+        for (n, k) in [(18432, 1536), (7680, 768), (3072, 384), (384, 192)] {
+            self.prepare([120, n, k, n])?;
+        }
+        for c in [96, 192, 384, 768] {
+            self.prepare([256, c, c, c])?;
+            self.prepare([256, c, 7 * c, c])?;
+            self.prepare([1, c, 7 * c, 7 * c])?;
+        }
+        Ok(())
     }
 
     fn prepare(&self, [rows, n, k, stride]: [usize; 4]) -> Result<Plan> {

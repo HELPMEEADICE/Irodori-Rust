@@ -40,9 +40,13 @@ foreach($op in 'ada_projection','ada_project96','ada_flash_r4','ada_encoder','ad
 
 ## 解码乘法精度
 
-默认 `--decoder-math auto` 在 SM 12.0 且 BF16 主模型、cuBLASLt 混合计划可用时优先使用 FP16 乘数与 FP32 累加。其余 SM80 及更新 CUDA 设备沿用 TF32。旧架构或设置 `NVIDIA_TF32_OVERRIDE=0` 时自动使用严格 FP32，此时显式请求 `--decoder-math tf32` 会报错。`--decoder-math fp32` 保持原严格路径。命令行优先于 `IRO_CUDA_TF32=0/1`，后者优先于配置中的 `model.decoder_math`。
+默认 `--decoder-math auto` 在 SM 12.0 或已验证的 RTX 4080 SUPER（SM89、cuBLASLt 130501）上，BF16 主模型且混合计划可用时优先使用 FP16 乘数与 FP32 累加。其余 SM80 及更新 CUDA 设备沿用 TF32。未选用 FP16 时，旧架构或设置 `NVIDIA_TF32_OVERRIDE=0` 会自动使用严格 FP32，此时显式请求 `--decoder-math tf32` 会报错。`--decoder-math fp32` 保持原严格路径。命令行优先于 `IRO_CUDA_TF32=0/1`，后者优先于配置中的 `model.decoder_math`。
 
-解码期内，每次符合范围的 GEMM 单独请求 [cuBLAS 13.3 的 CUBLAS_COMPUTE_32F_FAST_TF32](https://docs.nvidia.com/cuda/archive/13.3.0/cublas/index.html)。库可按形状选择 TF32 乘法，输入、输出及累加保持 FP32。切换时作废旧图，不改句柄全局模式。编码器、RF、Snake、偏置、残差加法及专用末端单声道卷积保留原精度。
+RTX 4080 SUPER（SM89，cuBLASLt 130501）可在 BF16 主模型下显式指定 `--decoder-math fp16_acc32`，无需启用参考采样调度。此时 `codec_math=fp16_acc32`，`decoder_tf32_scope=off`。选择时检查 HMMA 的 FP16 乘数和 FP32 累加标志，并校验算法 21、64×64、32×6、非 split-K 的零工作区计划。上采样、1×1、展开七点卷积写连续 FP32 行，分相七点卷积的输出行距为 7 倍通道数。各实际形状首次创建计划时仍逐项检查。显式请求遇到不兼容的设备或计划将报错。
+
+解码过程中可用 `IRO_CUDA_FUSED_CONV7=0` 对照融合七点卷积与分相 Lt 路径，`IRO_CUDA_RESIDUAL_REUSE=0` 禁用残差缓冲复用，`IRO_CUDA_DECODE=0` 关闭默认紧凑尾块和融合残差。SM89 的这些 FP16 优化仅在解码器切换到该模式时生效。编码器保持原精度。
+
+TF32 解码期内，每次符合范围的 GEMM 单独请求 [cuBLAS 13.3 的 CUBLAS_COMPUTE_32F_FAST_TF32](https://docs.nvidia.com/cuda/archive/13.3.0/cublas/index.html)。库可按形状选择 TF32 乘法，输入、输出及累加保持 FP32。切换时作废旧图，不改句柄全局模式。编码器、RF、Snake、偏置、残差加法及专用末端单声道卷积保留原精度。
 
 |主模型|启用 TF32 时的默认范围|允许使用 TF32 的矩阵乘法|
 |---|---|---|

@@ -1,5 +1,13 @@
 # 数值回归
 
+在 SM89 上复用已有 BF16 Golden 时，`ada_matrix.py` 的 Rust 回放可指定 `--decoder-math fp16_acc32`、`--decoder-math fp32` 或 `--decoder-math tf32`（默认）。前两者要求 `decoder_tf32_scope=off`，后者要求 `all`。每种模式使用独立的 `--out`。例如在下方的 `$common`、`$T` 和 `$Exe` 准备好后运行
+
+```powershell
+python -B tools/golden/ada_matrix.py @common --golden "$T/gold" --exe $Exe --out "$T/half" --compact --decoder-math fp16_acc32
+```
+
+检查 `matrix.csv` 的 `exact` 与 `checked`、`latent_max`、`same_wav` 和 `errors`。同潜变量对照要求 `latent_max=0`。完整短句的解码层误差保存在各用例的 `metrics.json`，长句分窗另做接缝检查。
+
 ## RTX 4080 SUPER 第四轮回放
 
 在参考项目已有的开发 Python 环境中运行，依赖 PyTorch 2.10.0+cu128、同版本 torchaudio、soundfile、NumPy、safetensors 和原项目依赖。$Ref 指向含 models 的原发行根目录，$Voice 指向已有 48 kHz 的 fp32 基准 WAV，$T 是尚不存在的本地输出根，$Exe 是固定的 CUDA 构建。需将原项目和 DACVAE 放入 PYTHONPATH，保持其内容只读。以下命令每次使用新目录。任何数值运行均不得计入性能。

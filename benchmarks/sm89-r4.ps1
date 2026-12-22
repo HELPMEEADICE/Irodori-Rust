@@ -4,7 +4,8 @@ param(
     [Parameter(Mandatory)][string]$Base,
     [Parameter(Mandatory)][string]$Exe,
     [Parameter(Mandatory)][string]$Out,
-    [ValidateSet('long','standard','15')][string[]]$Cases=@('long','standard','15'),
+    [ValidateSet('long','standard','short','15')][string[]]$Cases=@('long','standard','15'),
+    [switch]$AutoFp16,
     [ValidateRange(5,100)][int]$Runs=8,
     [ValidateRange(2,50)][int]$Warmup=2,
     [string]$BaseRevision,
@@ -33,38 +34,51 @@ foreach($id in 'a','b') {
                                     version=(Get-Item -LiteralPath $found).VersionInfo.FileVersion}
     }
 }
-@{cases=$Cases; order=$groups; runs=$Runs; warmup=$Warmup; revisions=@{a=$BaseRevision;b=$Revision}
+$config=@{cases=$Cases; order=$groups; runs=$Runs; warmup=$Warmup; revisions=@{a=$BaseRevision;b=$Revision}
   binaries=$hash; libraries=$libraries; long=(Get-FileHash "$PSScriptRoot/long.txt").Hash
   steps=40; sample_rate=48000; dtype='bf16'; codec='fp32'; codec_math='tf32'
-  decoder_tf32_scope='all'; IRO_CUDA_SM89_RF='1'} | ConvertTo-Json -Depth 5 | Set-Content "$Out/config.json"
+  decoder_tf32_scope='all'; IRO_CUDA_SM89_RF='1'}
+if($AutoFp16){
+    $config.codec_math=@{a='tf32';b='fp16_acc32'}
+    $config.decoder_tf32_scope=@{a='all';b='off'}
+}
+if($Cases -contains 'short'){ $config.short_warmup_cycles=4 }
+$config | ConvertTo-Json -Depth 5 | Set-Content "$Out/config.json"
 try {
     $env:IRO_CUDA_SM89_RF='1'
     foreach($case in $Cases) {
         foreach ($group in $groups) {
             $id=$group.Substring(0,1)
             $binary=$bins[$id]
+            $half=$AutoFp16 -and $id -eq 'b'
+            $mode=if($half){'auto'}else{'tf32'}
+            $expected=if($half){'fp16_acc32'}else{'tf32'}
+            $scope=if($half){'off'}else{'all'}
+            $cycles=if($case -eq 'short'){4}else{$Warmup}
+            $factor=if($case -eq 'short'){5}else{1}
             if((Get-FileHash -LiteralPath $binary).Hash -ne $hash[$id]){throw 'Binary changed'}
             $dest="$Out/$case-$group"
             if($case -eq '15'){
                 New-Item -ItemType Directory $dest | Out-Null
-                & $binary benchmark --backend cuda --seconds 15 --decoder-math tf32 --budget-mib 6144 --warmup $Warmup --runs $Runs > "$dest/cuda-15.jsonl" 2> "$dest.log"
+                & $binary benchmark --backend cuda --seconds 15 --decoder-math $mode --budget-mib 6144 --warmup $Warmup --runs $Runs > "$dest/cuda-15.jsonl" 2> "$dest.log"
                 if($LASTEXITCODE){throw '15 s benchmark failed'}
             } else {
-                & "$PSScriptRoot/stress.ps1" -Exe $binary -Backend cuda -Case $case -Out $dest -DecoderMath tf32 -Warmup $Warmup -Runs $Runs -Telemetry *> "$dest.log"
+                & "$PSScriptRoot/stress.ps1" -Exe $binary -Backend cuda -Case $case -Out $dest -DecoderMath $mode -Warmup ($cycles*$factor) -Runs ($Runs*$factor) -Telemetry *> "$dest.log"
             }
             $data=Get-Content "$dest/cuda-$case.jsonl" | ConvertFrom-Json | Where-Object last
             foreach($row in $data){
                 if($row.last.diagnostic -or $row.backend -ne 'cuda' -or $row.dtype -ne 'bf16' -or
                    $row.sample_rate -ne 48000 -or $row.last.samples -ne 48000*$row.seconds -or
-                   $row.last.steps -ne 40 -or $row.codec -ne 'fp32' -or $row.codec_math -ne 'tf32' -or
-                   $row.decoder_tf32_scope -ne 'all' -or !$row.last.reference_schedule){
+                   $row.last.steps -ne 40 -or $row.codec -ne 'fp32' -or $row.codec_math -ne $expected -or
+                   $row.decoder_tf32_scope -ne $scope -or !$row.last.reference_schedule){
                     throw "Unexpected run metadata $dest"
                 }
             }
             $times=if($case -eq 'standard'){'1,2,5,10,20,30,45,60'}elseif($case -eq 'long'){'60'}else{'15'}
+            if($case -eq 'short'){ $times='1,2,3,4,5' }
             if((($data.seconds | Select-Object -Unique) -join ',') -ne $times){throw "Incorrect durations $dest"}
             foreach($series in ($data | Group-Object seconds)) {
-                if(@($series.Group | Where-Object warmup).Count -ne $Warmup -or
+                if(@($series.Group | Where-Object warmup).Count -ne $cycles -or
                    @($series.Group | Where-Object { !$_.warmup }).Count -ne $Runs){throw "Run count mismatch $dest"}
             }
             if((Get-FileHash -LiteralPath $binary).Hash -ne $hash[$id]){throw 'Binary changed'}

@@ -152,7 +152,7 @@ Invoke-RestMethod http://127.0.0.1:9880/healthz
 
 - **기본값:** BF16 메인 모델, FP32 코덱 저장, `auto` 디코더 연산, 40스텝 RF, 독립 CFG, 선형 스케줄, 48 kHz 모노 출력(초당 25프레임, 세그먼트당 최대 60초).
 - **자동 혼합 정밀도 디코딩 (`--decoder-math auto`):**
-  - 지원되는 **CUDA**(cuBLASLt HMMA 검사를 통과한 SM 12.0) 및 **Vulkan**(FP16 협동 행렬을 지원하는 검증된 장치)에서는 BF16 실행 시 DACVAE 디코딩에 `fp16_acc32`(FP16 곱셈, FP32 누적)를 자동 선택합니다.
+  - 지원되는 **CUDA**(cuBLASLt HMMA 검사를 통과한 SM 12.0 또는 RTX 4080 SUPER [SM89, cuBLASLt 130501]) 및 **Vulkan**(FP16 협동 행렬을 지원하는 검증된 장치)에서는 BF16 실행 시 DACVAE 디코딩에 `fp16_acc32`(FP16 곱셈, FP32 누적)를 자동 선택합니다.
   - 미지원 환경에서는 CUDA가 `tf32`(지원 시) 또는 `fp32`로, Vulkan이 `fp32`로 자동 폴백합니다.
   - 엄격한 FP32 디코딩이 필요하면 `--decoder-math fp32`를, 메인 모델까지 완전 FP32로 실행하려면 `--dtype fp32`를 함께 지정하세요.
   - 우선순위: CLI 인자 > 환경 변수 `IRO_CUDA_TF32=0/1` > `config.yaml`. 실제 선택된 모드는 시작 로그나 `/healthz`의 `codec_math`에서 확인할 수 있습니다.

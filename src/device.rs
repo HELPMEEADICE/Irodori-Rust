@@ -411,10 +411,12 @@ impl Device {
         step >= 1024
             && match std::env::var("IRO_COMPACT_TAIL") {
                 Ok(value) => value == "1",
-                Err(_) => {
-                    self.decoder == DecoderMath::Tf32
-                        || self.pool.borrow().backend.prefer_compact_tail()
-                }
+                // Metadata and seam checks also query this outside the decode guard.
+                Err(_) => match self.decoder {
+                    DecoderMath::Tf32 => true,
+                    DecoderMath::Fp16Acc32 => self.pool.borrow().backend.prefer_fp16_compact_tail(),
+                    DecoderMath::Fp32 => self.pool.borrow().backend.prefer_compact_tail(),
+                },
             }
     }
     pub fn fused_residual(&self) -> bool {

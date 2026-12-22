@@ -1,5 +1,16 @@
 # 同噪声数值验证
 
+## RTX 4080 SUPER 的 FP16_ACC32 验收
+
+2026-12-22，候选 b0857a0，BF16 主干，40 步，48 kHz。用 8636fa1 的 `tools/golden/ada_matrix.py --compact --decoder-math fp16_acc32` 回放本卡第四轮 23 组严格解码 Golden，均设 `IRO_CUDA_SM89_RF=1`。每组读取外部噪声并独立执行生产和追踪。见[逐项数据](benchmarks/sm89-decoder-numerics.csv)及[逐层误差](benchmarks/sm89-decoder-layers.csv)。
+
+- 4149/4149 个编码及采样检查点逐位一致，所有最终潜变量最大差为零。含参考、标签、续写、交替引导、三句自动和固定时长。三句两项均为 177 帧、339840 样本。续写为 92160 样本。
+- 12 组短输入全层追踪，对齐 stem、四个 DecoderBlock 和输出投影，共 72 项。最大相对 L2 为 0.001825（向上取整，续写 decoder_12），低于 0.10。长输入按窗口解码，不将最后一个窗口与完整层比较。
+- FP32 音频最大绝对误差 0.002493，WAV 最大 0.002503，WAV 最低余弦 0.999999722。原阈值为最大差 0.20、余弦 0.995，潜变量最大差 0.35。23 项生产与追踪 WAV 均逐位相同。试听 2 秒日语短句并与 Python 三句样本对听 7.08 秒版本，停顿位置一致，未听到明显爆音或断裂。未做盲听。
+- `BACKEND=cuda`、`IRO_TEST_VAE=1` 单独运行 `decoder_fp16_seams`，103、106、119、120、121、207、208、209、449、1500 帧的全局和接缝峰值均为零。另跑 `scripts/test.ps1 -Backend cuda -GPU`。生产 `check-reuse.ps1 -Backend cuda -DecoderMath fp16_acc32` 的 21 请求发生 3 次回收，开关两侧每次 FP32 与 WAV SHA256 均一致。
+- 严格对照仍为 BF16 主干，显式 `fp32/off`，另测 `tf32/all`。两种模式各测 standard2 和 long，均与 Python 潜变量逐位一致。严格 FP32 的 standard2 生产 tile 4096 和全层追踪 tile 0 有 37 个 PCM16 样本相差 1 个量化单位，保留 `production_trace_mismatch`。c121d27 同样复现，两版本生产 WAV 彼此相同，全层 WAV 也彼此相同。其余三项生产与追踪一致。ad8c251 将严格 FP32 追踪也设为 tile 4096 后与生产 WAV 逐位相同。
+- ad8c251 自动模式重放全部 23 组生产输入，逐个 WAV 与显式候选一致。另在未设 RF 时注入同一 standard2 和 long 潜变量，输出与上述生产 WAV 一致。
+
 ## SM89 第四轮同噪声验收
 
 2026-12-22，在 RTX 4080 SUPER 上，Rust 35904c3 以 BF16、codec_math=tf32、decoder_tf32_scope=all 和 FP32 存储累加运行。Python 2.10.0+cu128 的主干为 BF16，cuDNN 和 matmul TF32 均关闭。各用例读取本机 Python 的外部噪声，生产图与追踪各执行一次。三方比较使用相同的 60 秒 long 文本和初始噪声。所有路径均为 40 步、48 kHz。

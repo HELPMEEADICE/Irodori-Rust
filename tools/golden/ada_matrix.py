@@ -117,7 +117,7 @@ def replay(args):
         if name.startswith("tokens") and (ref / "ids.f32").stat().st_size // 4 != int(name[6:]):
             raise ValueError("unexpected token count")
         cmd = [args.exe, "synthesize", "--models", args.reference / "models",
-               "--backend", "cuda", "--dtype", "bf16", "--decoder-math", "tf32",
+               "--backend", "cuda", "--dtype", "bf16", "--decoder-math", args.decoder_math,
                "--no-trim", "--noise", ref / "noise.f32", *common,
                "--params", json.dumps(spec, ensure_ascii=False, separators=(",", ":"))]
         keys = required(name if name in CASES else "bf16")
@@ -162,15 +162,18 @@ def replay(args):
                 errors.append(mode)
                 break
             info = json.loads((dst / f"{mode}.json").read_text("utf8"))
-            codec_math(info, "tf32")
+            actual = codec_math(info, args.decoder_math)
+            scope = "all" if actual == "tf32" else "off"
             last = info["last"]
             if not last.get("reference_schedule") or info["codec"] != "fp32" or info["backend"] != "cuda":
                 errors.append(mode + "_schedule")
             if (info["sample_rate"], info["dtype"], info["decoder_tf32_scope"], last["steps"],
-                    last["seed"], last["samples"]) != (48000, "bf16", "all", 40, seed,
+                    last["seed"], last["samples"]) != (48000, "bf16", scope, 40, seed,
                                                         (ref / "audio.f32").stat().st_size // 4):
                 errors.append(mode + "_metadata")
-        row = dict(case=name, seed=seed, frames=(ref / "noise.f32").stat().st_size // 128,
+        row = dict(case=name, seed=seed, codec_math=args.decoder_math,
+                   decoder_tf32_scope="all" if args.decoder_math == "tf32" else "off",
+                   frames=(ref / "noise.f32").stat().st_size // 128,
                    tokens=(ref / "ids.f32").stat().st_size // 4, exact=0, checked=0,
                    first="", latent_l2="", wav_cos="", wav_max="", production_cos="", same_wav=False, errors="", audio_cos="", audio_max="", latent_max="")
         if not errors:
@@ -244,6 +247,8 @@ if __name__ == "__main__":
     suite.add_argument("--boundaries", action="store_true", help="separate token boundaries and zero guidance")
     p.add_argument("--compact", action="store_true", help="omit optional Rust-only probes, compare every required key")
     p.add_argument("--exe", type=Path)
+    p.add_argument("--decoder-math", choices=("tf32", "fp32", "fp16_acc32"), default="tf32",
+                   help="Rust replay only. Python Golden always uses strict FP32 decoding.")
     p.add_argument("--out", type=Path)
     p.add_argument("--review", type=Path, help="offline, reuse an existing replay directory")
     args = p.parse_args()

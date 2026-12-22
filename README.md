@@ -152,7 +152,7 @@ Streaming synthesizes phrase by phrase (40 steps per phrase) and flushes each ch
 
 - **Defaults:** BF16 main model, FP32 codec storage, `auto` decoder math, 40 RF steps, independent CFG, linear schedule, 48 kHz mono output (25 frames/s, up to 60 s per segment).
 - **Automatic mixed-precision decoding (`--decoder-math auto`):**
-  - On supported **CUDA** (SM 12.0 passing cuBLASLt HMMA checks) and **Vulkan** (verified reference devices with FP16 cooperative matrix support), BF16 runs default to `fp16_acc32` (FP16 multiplication, FP32 accumulation) inside DACVAE decoding.
+  - On supported **CUDA** (SM 12.0 or RTX 4080 SUPER [SM89, cuBLASLt 130501] passing cuBLASLt HMMA checks) and **Vulkan** (verified reference devices with FP16 cooperative matrix support), BF16 runs default to `fp16_acc32` (FP16 multiplication, FP32 accumulation) inside DACVAE decoding.
   - Otherwise CUDA falls back to `tf32` (when supported) or `fp32`, and Vulkan falls back to `fp32`.
   - Need strict IEEE FP32 decoding? Pass `--decoder-math fp32`. Need full FP32 everywhere? Add `--dtype fp32`.
   - Precedence: CLI flags > `IRO_CUDA_TF32=0/1` > `config.yaml`. Check `codec_math` in startup logs or `/healthz` to see what was selected.

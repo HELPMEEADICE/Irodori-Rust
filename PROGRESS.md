@@ -1,5 +1,13 @@
 # 开发进度
 
+## RTX 4080 SUPER 解码优化（2026-12-22）
+
+从 c121d27 在本地 codex/sm89-decoder-fp16 开发。b0857a0 增加显式 FP16_ACC32，8636fa1 扩展数值回放，ad8c251 在 BF16 主模型、SM89 RTX 4080 SUPER、cuBLASLt 130501 且布局检查通过时默认选择 fp16_acc32/off。编码器精度不变。高速采样仍需 IRO_CUDA_SM89_RF=1，独立包使用 start-cuda-sm89.cmd。显式 --decoder-math tf32 和 --decoder-math fp32 可切回对照。
+
+本次解锁后重新进行 [A/B/B/A 测量](PERFORMANCE.md)，long 60 秒解码 203.786 → 148.258 ms，总耗时 617.799 → 573.813 ms。见[卷积消融](OPTIMIZATION.md)、[逐层、接缝、回收与试听](NUMERICAL_VALIDATION.md)。CUDA 独立包默认冒烟及 RF 模式 API 16 项作业通过。未复测其他 Ada 卡、物理 SM120 和 Vulkan 实卡，未重新生成跨卡 Golden。严格 FP32 短句不同分块的 1 LSB 差异仍保留。
+
+独立 CUDA ZIP 逐项复读校验 86 个文件。SHA256 为 `4ABA3A90A94BA354ED9BD0CF766721F9C70FABC6563B1AB58723E94138117AC0`。包内主程序 SHA256 为 `7AF0E71F68CFA99BA3D77D01D0560AFA3ED9A67D3D285D4DA6B82AB5A64B0838`，与交叉计时 B 仅 PE 时间戳和校验和字段共 4 字节不同。打包后再次通过 CUDA 冒烟、16 项 API、服务退出与 IPC 检查。格式、离线 Clippy、模型检查和双端构建通过。
+
 ## RTX 4080 SUPER 第四轮（2026-12-22）
 
 从 main 的 f44ae9f 新建本地 codex/cuda-sm89-r4 分支。以原第三轮高速程序 lt1 对比本轮 35904c3。RTX 4080 SUPER，SM 8.9，驱动 621.14，CUDA 13.3，cuBLASLt 130501，Rust stable 1.97 x64 GNU。保留原始 Python、模型、历史产物和 Cargo.lock。新结果放在独立目录。第四轮共 14 个提交，已通过 codex/cuda-sm89-r4（0ba574b）合入 main，默认调度保持不变。

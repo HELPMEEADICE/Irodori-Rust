@@ -347,13 +347,14 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         legacy_gelu: std::env::var("IRO_CUDA_GELU").map_or(reference, |v| v == "legacy"),
         sm80: major >= 8,
         sm120,
+        ada_half: tuned,
         packed_rf,
         decoder_fp16: false,
         decoder_tf32: DecoderTf32::Off,
         default_tf32: DecoderTf32::All,
         half_lt: None,
         tf32_lt: None,
-        fast_decode: sm120 && std::env::var("IRO_CUDA_DECODE").as_deref() != Ok("0"),
+        fast_decode: (sm120 || tuned) && std::env::var("IRO_CUDA_DECODE").as_deref() != Ok("0"),
         ada_reference: r4 && packed_rf,
         ada_residual96: r4
             && packed_rf
@@ -368,7 +369,8 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         ada_point: ada_decode && std::env::var("IRO_CUDA_SM89_CONV1").as_deref() != Ok("0"),
         ada_col: ada_decode && std::env::var("IRO_CUDA_SM89_COL2IM").as_deref() != Ok("0"),
         ada_conv: ada_decode && std::env::var("IRO_CUDA_SM89_CONV7").as_deref() != Ok("0"),
-        fused_conv7: sm120 && std::env::var("IRO_CUDA_FUSED_CONV7").as_deref() != Ok("0"),
+        fused_conv7: (sm120 || tuned)
+            && std::env::var("IRO_CUDA_FUSED_CONV7").as_deref() != Ok("0"),
         mixed: false,
         fp16: major < 8,
         reference_flash: reference && flash.is_err(),
@@ -967,6 +969,7 @@ struct Cuda {
     legacy_gelu: bool,
     sm80: bool,
     sm120: bool,
+    ada_half: bool,
     packed_rf: bool,
     decoder_fp16: bool,
     decoder_tf32: DecoderTf32,
@@ -2216,11 +2219,15 @@ impl Backend for Cuda {
     fn set_decoder_fp16(&mut self, enabled: bool) -> Result<()> {
         if enabled {
             ensure!(
-                self.sm120 && !self.decoder_tf32(),
-                "FP16 decoder requires SM120 and TF32 off"
+                (self.sm120 || self.ada_half) && !self.decoder_tf32(),
+                "FP16 decoder requires SM120 or a validated SM89 configuration, with TF32 off"
             );
             if self.half_lt.is_none() {
-                self.half_lt = Some(lt::Decoder::open(true)?);
+                let decoder = lt::Decoder::open(true)?;
+                if self.ada_half {
+                    decoder.check_ada_layouts()?;
+                }
+                self.half_lt = Some(decoder);
             }
         }
         if self.decoder_fp16 != enabled {
@@ -2324,7 +2331,7 @@ impl Backend for Cuda {
         self.residual_conv7(out, x, w, b, rows, channels, dilation, None)
     }
     fn reuse_residual7_output(&self, rows: usize, channels: usize) -> bool {
-        self.sm120
+        (self.sm120 || self.ada_half && self.decoder_fp16)
             && self.conv7 != Some(false)
             && matches!(channels, 96 | 192 | 384)
             && ((2 << 20)..=(8 << 20)).contains(&rows.saturating_mul(channels))
@@ -2489,11 +2496,14 @@ impl Backend for Cuda {
         );
         Ok(true)
     }
-    fn prefer_compact_tail(&self) -> bool {
+    fn prefer_fp16_compact_tail(&self) -> bool {
         self.fast_decode
     }
+    fn prefer_compact_tail(&self) -> bool {
+        self.fast_decode && self.sm120
+    }
     fn prefer_residual7(&self) -> bool {
-        self.fast_decode
+        self.fast_decode && (self.sm120 || self.decoder_fp16)
             || self.ada_decode && self.reference_schedule() && self.decoder_tf32 == DecoderTf32::All
     }
     fn reference_schedule(&self) -> bool {

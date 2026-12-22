@@ -177,6 +177,9 @@ pub trait Backend {
     fn prefer_modulate(&self) -> bool {
         true
     }
+    fn prefer_fp16_compact_tail(&self) -> bool {
+        self.prefer_compact_tail()
+    }
     fn prefer_compact_tail(&self) -> bool {
         false
     }
