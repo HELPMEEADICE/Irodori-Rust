@@ -244,6 +244,10 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         _ => None,
     };
     let ada_rf = std::env::var("IRO_CUDA_SM89_RF");
+    let r4 = tuned
+        && ada_rf.as_deref() == Ok("1")
+        && std::env::var("IRO_CUDA_SM89_R4").as_deref() != Ok("0")
+        && std::env::var("IRO_CUDA_RF").as_deref() != Ok("0");
     let mut reference = (sm120 || ada && matches!(ada_rf.as_deref(), Ok("1" | "plain")))
         && std::env::var("IRO_CUDA_RF").as_deref() != Ok("0");
     let configured = std::env::var("IRO_CUDA_GEMM");
@@ -258,7 +262,7 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
                 mode,
                 ada && reference,
             ) {
-                Ok(lt) => Some(lt),
+                Ok(lt) => Some(lt.with_ada_r4(r4)),
                 Err(err) if configured.is_err() => {
                     // Installing the optional dispatch as the default must
                     // not make an existing cuBLAS-only setup unusable.
@@ -273,6 +277,7 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         _ => None,
     };
     let packed_rf = sm120 || ada && reference && ada_rf.as_deref() == Ok("1");
+    let ada_decode = r4 && packed_rf && std::env::var("IRO_CUDA_DECODE").as_deref() != Ok("0");
     let flash = std::env::var("IRO_CUDA_FLASH");
     Ok(Box::new(Cuda {
         profile: Profile::open(&stream),
@@ -332,9 +337,7 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         half_lt: None,
         tf32_lt: None,
         fast_decode: sm120 && std::env::var("IRO_CUDA_DECODE").as_deref() != Ok("0"),
-        ada_decode: tuned
-            && packed_rf
-            && std::env::var("IRO_CUDA_DECODE").as_deref() != Ok("0"),
+        ada_decode,
         fused_conv7: sm120 && std::env::var("IRO_CUDA_FUSED_CONV7").as_deref() != Ok("0"),
         mixed: false,
         fp16: major < 8,
@@ -1206,7 +1209,13 @@ impl Cuda {
         });
         Ok(())
     }
-    fn projection_prefix(rows: usize) -> usize {
+    fn projection_prefix(&self, rows: usize) -> usize {
+        if let Some(lt) = &self.velocity {
+            let bytes = lt.dit_workspace(rows);
+            if bytes > lt::DIT_WORKSPACE {
+                return bytes;
+            }
+        }
         if rows <= 288 {
             lt::DIT_WORKSPACE
         } else {
@@ -1216,7 +1225,7 @@ impl Cuda {
     fn projection_workspace(&mut self, rows: usize, bytes: usize) -> Result<(u64, u64)> {
         // Preserve the short DiT split-K reductions. The workspace prefix
         // is disjoint from the packed inputs and outputs during replay.
-        let prefix = Self::projection_prefix(rows);
+        let prefix = self.projection_prefix(rows);
         let base = self.workspace(bytes + prefix)?;
         Ok((base + prefix as u64, base))
     }
@@ -1583,7 +1592,9 @@ impl Cuda {
             if lt.prepare_packed([rows, n, k]) {
                 measure!(
                     self,
-                    if rows >= 1500 {
+                    if n == 3680 {
+                        "lt_ada_up"
+                    } else if rows >= 1500 {
                         "lt_long_down"
                     } else {
                         "lt_short_packed"
@@ -1596,19 +1607,11 @@ impl Cuda {
                 return Ok(());
             }
         }
-        if Self::projection_prefix(rows) != 0 {
+        let prefix = self.projection_prefix(rows);
+        if prefix != 0 {
             if let Some(lt) = self.velocity.as_mut().filter(|v| v.dit(rows, n, k)) {
                 measure!(self, "packed_dit", Call::Blas, unsafe {
-                    lt.run(
-                        &self.stream,
-                        [rows, n, k],
-                        w,
-                        src,
-                        dst,
-                        0,
-                        work,
-                        lt::DIT_WORKSPACE,
-                    )?;
+                    lt.run(&self.stream, [rows, n, k], w, src, dst, 0, work, prefix)?;
                 });
                 return Ok(());
             }
@@ -2558,7 +2561,7 @@ impl Backend for Cuda {
             }
             max_keys = max_keys.max(keys);
         }
-        let limit = ((64 << 20) - Self::projection_prefix(rows)) / (2 * 1280);
+        let limit = ((64 << 20) - self.projection_prefix(rows)) / (2 * 1280);
         if max_keys > limit || 4 * rows + rows.max(branch + 2 * max_keys) > limit {
             return Ok(false);
         }
@@ -2987,7 +2990,7 @@ impl Cuda {
                     direct && bias == 0 && self.velocity.as_ref().is_some_and(|v| v.dit(m, n, k));
                 let use_lt = direct && (rf_bias || projector) && self.velocity.is_some() || dit;
                 let capacity = if dit {
-                    lt::DIT_WORKSPACE
+                    self.velocity.as_ref().unwrap().dit_workspace(m)
                 } else {
                     lt::WORKSPACE
                 };
