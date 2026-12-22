@@ -288,7 +288,7 @@ KERNEL packed_adaln(float4 *y, const float4 *x, const float4 *table, int rows, u
 
 // ModernBERT's 768-wide LayerNorm. The first two warps each reduce
 // 256 values and the next two reduce 128, preserving ATen's row order.
-KERNEL layer768(float *y,const float *x,const float *w,int rounding) {
+KERNEL layer768(float *y,const float *x,const float *w,int rounding,int ordered) {
     __shared__ float2 partial[4];
     int tid=threadIdx.x, warp=tid/32;
     int base=blockIdx.x*768+4*tid;
@@ -324,7 +324,12 @@ KERNEL layer768(float *y,const float *x,const float *w,int rounding) {
     if(tid<192) {
         float2 a=partial[0], b=partial[1];
         float mu=(a.x+b.x)*.5f, d=a.x-b.x;
-        float variance=__fmaf_rn(d*d,192.f,a.y+b.y)/768.f;
+        // ATen on Ada rounds the 384-sample contribution before
+        // combining the two equal-size groups. Folding 384 * 0.5
+        // into 192 can move a BF16 tie by one FP32 ULP.
+        float m2=ordered ? __fmaf_rn(__fmul_rn(d*d,384.f),.5f,a.y+b.y)
+                         : __fmaf_rn(d*d,192.f,a.y+b.y);
+        float variance=m2/768.f;
         float inv=rsqrtf(variance+1e-5f);
         #pragma unroll
         for(int i=0;i<4;i++) {

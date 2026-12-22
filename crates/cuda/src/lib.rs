@@ -354,7 +354,7 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         half_lt: None,
         tf32_lt: None,
         fast_decode: sm120 && std::env::var("IRO_CUDA_DECODE").as_deref() != Ok("0"),
-        ada_cfg: r4 && packed_rf,
+        ada_reference: r4 && packed_rf,
         ada_residual96: r4
             && packed_rf
             && std::env::var("IRO_CUDA_SM89_RESIDUAL96").as_deref() != Ok("0"),
@@ -975,7 +975,7 @@ struct Cuda {
     ada_decode: bool,
     ada_three: bool,
     ada_flash: bool,
-    ada_cfg: bool,
+    ada_reference: bool,
     ada_residual96: bool,
     ada_encoder: bool,
     ada_mid_matrix: bool,
@@ -2572,7 +2572,7 @@ impl Backend for Cuda {
         self.supports_joint_k8() && std::env::var("IRO_CUDA_MASKED").as_deref() == Ok("1")
     }
     fn prefer_reference_cfg(&self) -> bool {
-        self.ada_cfg && self.supports_joint_k8()
+        self.ada_reference && self.supports_joint_k8()
     }
     fn prefer_condition_gaps(&self, later_keys: bool) -> bool {
         self.prefer_masked_attention()
@@ -3490,7 +3490,8 @@ impl Cuda {
                     && groups == 1
                     && w != 0
                 {
-                    launch!(self, "layer768", rows * 256, y, x, w, rounding);
+                    let ordered = u32::from(self.ada_reference && self.reference_schedule());
+                    launch!(self, "layer768", rows * 256, y, x, w, rounding, ordered);
                 } else {
                     launch!(
                         self,
