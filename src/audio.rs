@@ -491,6 +491,17 @@ mod tests {
             }
         }
     }
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn ada_loudness_two_seconds() {
+        if std::is_x86_feature_detected!("fma") {
+            let x: Vec<_> = (0..96000)
+                .map(|i| ((i % 129) - 64) as f32 / 1024.)
+                .collect();
+            // AudioSignal(..., 48000).loudness() on PyTorch 2.10 CPU.
+            assert_eq!(integrated_lufs(&x, ReferenceFilter::Ada), -28.645674);
+        }
+    }
     #[test]
     fn matches_audiotools() {
         let x: Vec<_> = (0..57123)
