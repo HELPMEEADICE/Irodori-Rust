@@ -1,5 +1,21 @@
 # 第二阶段实测与瓶颈排序
 
+## SM89 解锁后 BF16 采样定位（ad8c251）
+
+2026-12-22，RTX 4080 SUPER，621.14，NVRTC 13.3，cuBLASLt 130501。复用上轮正式 B 程序。按下节 Nsight Systems 命令改用 --decoder-math fp16_acc32，RF=1，官方 long 60 秒，40 步，48 kHz，codec_math=fp16_acc32，decoder_tf32_scope=off。按两次完整音频读回之间的内核分组，得到[热请求明细](benchmarks/sm89-panels-profile.csv)。历史 423.936 ms 来自独立的无追踪计时，不能直接减去本次诊断时间。
+
+| 采样内核 | 调用次数 | GPU 累计 ms |
+|---|---:|---:|
+| 双路 SwiGLU | 480 | 121.681 |
+| QKV 和门控联合投影 | 480 | 85.379 |
+| 主注意力 ada_head_packed_matrix_k8 | 624 | 61.592 |
+| 下投影含 96 行版 | 407 | 53.990 |
+| 输出投影含 96 行版 | 444 | 25.295 |
+| QKV 归一化与旋转打包 | 720 | 12.485 |
+| 打包 AdaLN | 960 | 9.510 |
+
+其中 3000 行双路上投影 240 次、80.405 ms，3000 行联合投影 222 次、54.467 ms，3000 行下投影 198 次、34.889 ms。四类融合投影合计 286.345 ms。主机等待与 GPU 重叠，库内核的混合符号未归入上表。详见[筛选](OPTIMIZATION.md)和[交叉测量](PERFORMANCE.md)。
+
 ## SM89 第四轮生产图诊断
 
 2026-12-22，RTX 4080 SUPER SM89，WDDM 621.14，CUDA 13.3，cuBLASLt 130501。诊断用官方 long，无参考音频，60 秒、40 步、48 kHz，BF16，FP32 存储和累加，codec_math=tf32，decoder_tf32_scope=all。[Nsight Systems 明细](benchmarks/sm89-r4-profile.csv) 中 a 是冻结的第三轮 lt1，b 是 6f35abe 的 96 行投影候选。最终 35904c3 又修正了冷请求的文本 LayerNorm，正式成绩另见 [PERFORMANCE.md](PERFORMANCE.md)。

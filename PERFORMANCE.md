@@ -1,5 +1,25 @@
 # 性能与精度实测
 
+## SM89 长句采样交叉复测（6a2b94e）
+
+2026-12-22，RTX 4080 SUPER SM89，驱动 621.14，cuBLASLt 130501。A 固定为上次解锁后的 ad8c251 程序，SHA256 前缀 F566F18A50B3，B 为 6a2b94e，前缀 0EF7E70021BD。两侧均为 CUDA 单端、IRO_CUDA_SM89_RF=1、BF16、FP32 编解码存储、codec_math=fp16_acc32、decoder_tf32_scope=off、40 步、48 kHz、6144 MiB。正式 long 使用 benchmarks/long.txt，无参考音频，60 秒共 2880000 样本。独立进程串行测量，含 GPU 等待和读回，不含预热、启动和写盘。关闭诊断、追踪和哈希，外部采集整卡遥测。
+
+| 顺序 | 每版热请求 | A 采样 ms | B 采样 ms | A 解码 ms | B 解码 ms | A 总计 ms | B 总计 ms |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| A/B/B/A | 10 | 402.800 | 402.764 | 141.397 | 142.909 | 545.452 | 545.317 |
+| B/A/A/B | 30 | 409.090 | 405.195 | 143.813 | 143.596 | 553.053 | 549.937 |
+
+每列独立取中位数。首轮基本持平，反向轮采样减少 3.895 ms，端到端减少 3.116 ms。最快候选为 540.856 ms，未达到 500 ms。首轮候选最大值 587.946 ms，高于对照 557.376 ms。旧程序本次也快于历史 573.813 ms，不把跨轮差额计作代码收益。standard 短文本 60 秒首轮总计 552.969 → 554.256 ms，与 long 分开。两版 long 应用池保留峰值 2051771112 字节、CUDA 池 2147483648 字节。各组整卡利用率至少 90% 时 SM 频率中位数为 2355–2565 MHz，含预热，桌面未隔离。
+
+[全部时长](benchmarks/sm89-panels.csv) · [反向轮](benchmarks/sm89-panels-reverse.csv) · [long 每次请求](benchmarks/sm89-panels-long.csv) · [算子诊断](PROFILING.md)
+
+```powershell
+./benchmarks/sm89-r4.ps1 -Base $A -Exe $B -Out $Out1 -Runs 5 -Warmup 2 -Cases long,short,standard -BaseRevision ad8c251 -Revision 6a2b94e -BothFp16
+./benchmarks/sm89-r4.ps1 -Base $A -Exe $B -Out $Out2 -Runs 15 -Warmup 3 -Cases long -Reverse -BaseRevision ad8c251 -Revision 6a2b94e -BothFp16
+python -B benchmarks/sm89-decoder.py $Out1 $Csv1
+python -B benchmarks/sm89-decoder.py $Out2 $Csv2
+```
+
 ## RTX 4080 SUPER 解锁后重测（2026-12-22）
 
 SM89，驱动 621.14，cuBLASLt 130501，BF16 主模型、FP32 编解码存储，40 步、48 kHz、6144 MiB 预算，均启用 IRO_CUDA_SM89_RF=1。A 为 c121d27 对应的第四轮 CUDA 发行程序（tf32/all），B 为 ad8c251 的 CUDA Release（auto 实选 fp16_acc32/off）。仅比较本次同机实测，未推算解锁本身的收益。
