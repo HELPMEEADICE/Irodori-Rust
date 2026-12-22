@@ -49,7 +49,10 @@ void main(){
     uvec4 ia=(rows+(gated?p[3]:0u))*(K/8)+v;
     uvec4 cols=col+r+(gated?uvec4(0,0,32,32):uvec4(0,32,64,96));
     uvec4 iw=min(cols,uvec4(3679u))*(K/8)+v;
-    for(uint t=0;t<K/8;t+=4){
+    // Match the SM89 down projection's K64 residue before the full tiles.
+    uint tail=(!gated && !projection)?p[8]/8:0;
+    for(uint pos=0;pos<K/8;pos+=4){
+        uint t=pos<tail?K/8-tail+pos:pos-tail;
         [[unroll]] for(uint i=0;i<4;i++){
             uint dst=(r+i*32)*5+v;
             S[dst]=a[ia[i]+t];

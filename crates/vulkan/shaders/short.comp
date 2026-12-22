@@ -38,7 +38,10 @@ void main(){
     for(uint start=0;start<K;start+=interval){
         ACC acc[4];
         [[unroll]] for(uint i=0;i<4;i++) acc[i]=ACC(0.);
-        uint stop=min(start+interval,K), t=start;
+        uint stop=min(start+interval,K);
+        // The SM89 K64 plan consumes the final incomplete tile first.
+        uint tail=mode==2?p[8]:0;
+        uint t=tail==0?start:stop-tail;
         // A split with an eight-element residue consumes it first.
         // Suppress the other half of A before the first K16 instruction.
         if(mode==2 && ((stop-start)&8u)!=0){
@@ -59,7 +62,8 @@ void main(){
             subgroupBarrier();
             t+=8;
         }
-        for(;t<stop;t+=16){
+        for(uint left=stop-start-((stop-start)&8u);left>0;left-=16){
+            if(t==stop) t=start;
             MAT_A x0,x1;
             MAT_B w0,w1;
             // A packs both 16-row halves next to each other for each K16.
@@ -76,6 +80,7 @@ void main(){
             acc[1]=coopMatMulAdd(x0,w1,acc[1]);
             acc[2]=coopMatMulAdd(x1,w0,acc[2]);
             acc[3]=coopMatMulAdd(x1,w1,acc[3]);
+            t+=16;
         }
         [[unroll]] for(uint i=0;i<4;i++){
             if(p[7]==0) sum[i]=acc[i];
