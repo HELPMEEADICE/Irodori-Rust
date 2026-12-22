@@ -63,7 +63,9 @@ def capture(args):
                "--no-tf32", "--out", str(args.golden / name), *common]
         if not seconds:
             cmd.append("--predict")
-        if (args.boundaries or args.clone_long) and seconds == 60:
+        if args.noise:
+            cmd.extend(["--noise", str(args.noise.resolve(strict=True))])
+        if (args.boundaries or args.clone_long or args.noise) and seconds == 60:
             cmd.append("--digest-decoder")
         for key, value in spec.items():
             cmd.extend(["--" + key.replace("_", "-"), str(value)])
@@ -110,6 +112,8 @@ def replay(args):
             raise ValueError(f"wrong conditions {name}")
         if digest(ref / "noise.f32") != meta["tensors"]["noise"]["sha256"]:
             raise ValueError("wrong noise")
+        if args.noise and digest(args.noise) != digest(ref / "noise.f32"):
+            raise ValueError("external noise differs from the stored BF16 initial state")
         if name.startswith("tokens") and (ref / "ids.f32").stat().st_size // 4 != int(name[6:]):
             raise ValueError("unexpected token count")
         cmd = [args.exe, "synthesize", "--models", args.reference / "models",
@@ -234,6 +238,7 @@ if __name__ == "__main__":
     p.add_argument("--golden", type=Path, required=True)
     p.add_argument("--voice", type=Path, required=True)
     p.add_argument("--cases", nargs="+")
+    p.add_argument("--noise", type=Path, help="one explicit case, BF16-representable values stored as little-endian f32")
     suite = p.add_mutually_exclusive_group()
     suite.add_argument("--clone-long", action="store_true", help="official 60 s text plus reference voice")
     suite.add_argument("--boundaries", action="store_true", help="separate token boundaries and zero guidance")
@@ -242,6 +247,8 @@ if __name__ == "__main__":
     p.add_argument("--out", type=Path)
     p.add_argument("--review", type=Path, help="offline, reuse an existing replay directory")
     args = p.parse_args()
+    if args.noise and len(args.cases or []) != 1:
+        p.error("--noise requires exactly one named case via --cases")
     if bool(args.exe) != bool(args.out):
         p.error("supply both --exe and --out for replay")
     if args.review and not args.exe:

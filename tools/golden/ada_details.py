@@ -34,7 +34,7 @@ def compare(name, manifest, trace):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("rf", type=Path, help="directory of capture_rf.py --text-mlp --all-steps jobs")
+    parser.add_argument("rf", type=Path, help="directory of capture_rf.py --text-mlp --all-steps --hash-only jobs")
     parser.add_argument("trace", type=Path, help="ada_matrix.py replay without --compact")
     parser.add_argument("csv", type=Path)
     args = parser.parse_args()
