@@ -40,6 +40,12 @@ try {
         $item="benchmarks/phase2-$report.csv"
         if(Test-Path -LiteralPath $item){$files+=$item}
     }
+    if ($Backend -ne 'vulkan') {
+        $files+=@("benchmarks/sm89-rf-long.csv","benchmarks/sm89-rf-layers.csv")
+        foreach($report in 'performance','profile','numerics','ablation','plans','kernels','details') {
+            $files+="benchmarks/sm89-r4-$report.csv"
+        }
+    }
     if ($Backend -ne 'cuda') {
         foreach ($report in 'nodes','micro','joint','switch','checks','golden','reuse',
                             'clean','clean-clocks','repeat','repeat-clocks','reverse','reverse-clocks',
@@ -61,6 +67,7 @@ try {
         Copy-Item -LiteralPath "$env:CUDA_PATH/EULA.txt" -Destination "$dest/licenses/CUDA-EULA.txt"
     }
     $options = if ($Backend -eq "both") {@("auto","cuda","vulkan")} else {@($Backend)}
+    if ($Backend -ne 'vulkan') { $options=@($options)+@("cuda-sm89") }
     foreach($mode in $options){
         Copy-Item -LiteralPath "scripts/start-$mode.cmd" -Destination $dest
     }
