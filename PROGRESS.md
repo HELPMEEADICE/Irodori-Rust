@@ -1,5 +1,11 @@
 # 开发进度
 
+## SM89 参考音频修正集成（2026-12-22）
+
+5c97110 在 7f5c6ad 的 CUDA 内核和调度上集成参考音频硬件 FMA、响度舍入修正、回归测试及诊断工具。两轮没有稳定收益的预取、QKV 分流和 SwiGLU 逐行重填仅保留[实验记录](OPTIMIZATION.md)。
+
+RTX 4080 SUPER，BF16、fp16_acc32/off、40 步、48 kHz。标准 23 项和额外 3 项参考输入共 4756 个编码及采样检查点逐位一致。CUDA 算子、跨版本回放及接缝通过，FP16_ACC32 的 10 个长度全局与接缝最大差均为零。21 个请求发生 3 次回收，FP32 及 WAV 哈希均一致。60 秒 long 正反两轮每版共 24 次，端到端中位数 560.159 → 563.208 ms。见[数值验收](NUMERICAL_VALIDATION.md)、[交叉计时](PERFORMANCE.md)和[诊断工具](PROFILING.md)。
+
 ## SM89 双路 SwiGLU（2026-12-22）
 
 c4169e9 为已验证的 RTX 4080 SUPER RF 路径加入 3000 和 1500 行边块调度。可设 IRO_CUDA_SM89_SWIGLU_EDGES=0 恢复原内核。以 6a2b94e 为对照，生产图诊断中 3000 行累计 83.341 → 79.292 ms，两种尺寸合计 126.010 → 121.005 ms。正式 long 正反两轮每版共 40 个热请求，采样中位数 406.998 → 400.652 ms，端到端 551.007 → 543.950 ms。最快 536.453 ms，未达到 500 ms。BF16、fp16_acc32/off、40 步、48 kHz。23 项同噪声复验通过。见[分形状诊断](PROFILING.md)、[微测](OPTIMIZATION.md)、[交叉实测](PERFORMANCE.md)和[数值复验](NUMERICAL_VALIDATION.md)。

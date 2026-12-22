@@ -1,5 +1,13 @@
 # 同噪声数值验证
 
+## SM89 参考语音响度修正（5c97110）
+
+保留 7f5c6ad 的 CUDA 内核和调度。Windows GNU 下两段参考样本的通用 mul_add 与硬件 FMA 有差异，响度归一化的微小偏差会传到编码器和后续 40 步采样。新路径仅在已验证的 Ada BF16 参考调度、x86_64 且支持 FMA 时启用。在原有音频预处理中使用硬件 FMA，按 FP32 舍入块能量和门限均值，保留其他平台路径。加入两秒合成输入的响度回归。不同音频不保证逐位一致。
+
+RTX 4080 SUPER、驱动 621.14、NVRTC 13.3.33、cuBLASLt 130501，固定集成版 SHA256 前缀 736A72D165BB。使用同卡 PyTorch 2.10.0+cu128 和 torchaudio 2.10.0+cu128、Irodori-TTS 149d17f、DACVAE 414c207 的严格 FP32 解码 Golden。按 tools/golden/ada_matrix.py --compact --decoder-math fp16_acc32 逐例从外部噪声回放生产和追踪。IRO_CUDA_SM89_RF=1、BF16、codec_math=fp16_acc32、decoder_tf32_scope=off、40 步、48 kHz，原阈值不变。
+
+[逐项矩阵](benchmarks/sm89-stable-numerics.csv)前 23 项按标准套件使用 Python FP32 的两秒参考 WAV，另 3 项使用 7f5c6ad 的 BF16 生产语音。两组编码及采样检查点分别为 4149/4149 和 607/607 逐位相同，潜变量最大差 0，音频最大差 0.002493，WAV 最大差 0.002503，最低余弦 0.999999722。26 项生产和追踪 WAV 各自相同，20 项无参考输入的生产 WAV 与 7f5c6ad 一致。long 的 163 个检查点全部相同，WAV SHA256 前缀 EF30B043F49A，余弦 0.999999908。试听标准续写 1.92 秒，未听到明显爆音。未做全套盲听。
+
 ## SM89 双路 SwiGLU 同噪声复验（c4169e9）
 
 RTX 4080 SUPER，驱动 621.14，cuBLASLt 130501，IRO_CUDA_SM89_RF=1，BF16、40 步、48 kHz，codec_math=fp16_acc32，decoder_tf32_scope=off。沿用下节同卡严格解码 Python Golden，以 tools/golden/ada_matrix.py --compact --decoder-math fp16_acc32 逐项从外部噪声回放生产与追踪。原阈值未调整。
