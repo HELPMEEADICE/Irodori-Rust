@@ -332,6 +332,9 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         half_lt: None,
         tf32_lt: None,
         fast_decode: sm120 && std::env::var("IRO_CUDA_DECODE").as_deref() != Ok("0"),
+        ada_decode: tuned
+            && packed_rf
+            && std::env::var("IRO_CUDA_DECODE").as_deref() != Ok("0"),
         fused_conv7: sm120 && std::env::var("IRO_CUDA_FUSED_CONV7").as_deref() != Ok("0"),
         mixed: false,
         fp16: major < 8,
@@ -925,6 +928,7 @@ struct Cuda {
     decoder_tf32: DecoderTf32,
     default_tf32: DecoderTf32,
     fast_decode: bool,
+    ada_decode: bool,
     fused_conv7: bool,
     mixed: bool,
     fp16: bool,
@@ -2345,6 +2349,7 @@ impl Backend for Cuda {
     }
     fn prefer_residual7(&self) -> bool {
         self.fast_decode
+            || self.ada_decode && self.reference_schedule() && self.decoder_tf32 == DecoderTf32::All
     }
     fn reference_schedule(&self) -> bool {
         self.reference && self.mixed && !self.fp16
@@ -2645,7 +2650,7 @@ impl Backend for Cuda {
     fn conv7_mono(&mut self, out: Id, x: Id, w: Id, b: Id, rows: usize) -> Result<bool> {
         let enabled = match std::env::var("IRO_MONO7") {
             Ok(value) => value == "1",
-            Err(_) => self.fast_decode,
+            Err(_) => self.prefer_residual7(),
         };
         if !enabled {
             return Ok(false);
