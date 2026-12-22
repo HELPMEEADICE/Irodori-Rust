@@ -34,7 +34,7 @@ void main(){
         // Keep the same K64 traversal when packed MLP is unavailable.
         uint width=p[7]!=0?p[7]:k;
         uint begin=t;
-        if(p[9]!=0) begin=t-p[9]+(t<stop-width+p[9]?width:0u);
+        if(p[11]!=0) begin=t-p[11]+(t<stop-width+p[11]?width:0u);
         uint start=narrowTail?begin:min(begin,k-16);
         uint next=narrowTail?min(t+16,stop):t+(((stop-t)&8u)!=0 ? 8u : 16u);
         if(!narrowTail) coopMatLoad(w,b,(col*k+start)/2,k/2,gl_CooperativeMatrixLayoutColumnMajor);

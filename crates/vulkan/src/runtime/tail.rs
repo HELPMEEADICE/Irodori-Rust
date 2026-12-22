@@ -216,7 +216,7 @@ fn packed_projection() -> anyhow::Result<()> {
     g.run(Op::Pack { len: count }, packed, w, 0, 0)?;
     for m in [
         16, 25, 50, 64, 65, 75, 96, 97, 100, 125, 128, 129, 150, 160, 161, 177, 200, 250, 256, 257,
-        288, 289, 511, 512, 1023, 1024, 1500, 3000, 3001, 4500,
+        288, 289, 500, 511, 512, 1023, 1024, 1500, 3000, 3001, 4500,
     ] {
         let len = m * dim;
         let x = g.alloc(len * 4)?;
@@ -230,10 +230,19 @@ fn packed_projection() -> anyhow::Result<()> {
         };
         let mut expected = vec![0u32; len];
         let mut got = expected.clone();
-        g.reference_rf = false;
-        g.run(op, y, x, packed, 0)?;
+        // Disable packing alone. Turning off RF also changes the SM89
+        // split widths, making the two paths compute different reductions.
+        let run = |g: &mut super::Vulkan, fast: bool| {
+            let pipeline = g.pipelines[super::PROJECTION];
+            if !fast {
+                g.pipelines[super::PROJECTION] = ash::vk::Pipeline::null();
+            }
+            let result = g.run(op, y, x, packed, 0);
+            g.pipelines[super::PROJECTION] = pipeline;
+            result
+        };
+        run(&mut g, false)?;
         g.download(y, bytemuck::cast_slice_mut(&mut expected))?;
-        g.reference_rf = true;
         g.graph_begin();
         g.run(op, y, x, packed, 0)?;
         g.graph_end()?;
@@ -248,11 +257,10 @@ fn packed_projection() -> anyhow::Result<()> {
             assert_eq!(diff, 0);
         }
         for fast in [false, true, true, false] {
-            g.reference_rf = fast;
             g.sync()?;
             let t = std::time::Instant::now();
             for _ in 0..20 {
-                g.run(op, y, x, packed, 0)?;
+                run(&mut g, fast)?;
             }
             g.sync()?;
             println!(

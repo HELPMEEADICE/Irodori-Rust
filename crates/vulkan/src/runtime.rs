@@ -2045,7 +2045,7 @@ impl Backend for Vulkan {
                 }
             } else if self.dit_split {
                 let (interval, tail) = projection_plan(self.ada_rf(), m, n, k);
-                grid.constants[9] = tail;
+                grid.constants[11] = tail;
                 interval
             } else {
                 0
@@ -2065,7 +2065,7 @@ impl Backend for Vulkan {
             {
                 let short = rf_split
                     || interval != 0
-                    || grid.constants[9] != 0
+                    || grid.constants[11] != 0
                     || (short_mma && m <= 128 && n / 16 <= 65535);
                 let (tm, tn) = if short { (16, 16) } else { (32, 64) };
                 grid.constants[7] = if rf_split { 192 } else { interval as u32 };
