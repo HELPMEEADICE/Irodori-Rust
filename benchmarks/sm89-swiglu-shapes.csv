@@ -1,0 +1,5 @@
+build,domain,name_or_copy_kind,calls,sum_ms,max_registers,max_smem_bytes,max_threads,copy_bytes,grid_x,grid_y,grid_z
+a,gpu,dual_swiglu,240,83.34055,230,49152,128,,58,24,1
+a,gpu,dual_swiglu,240,42.66924,230,49152,128,,58,12,1
+b,gpu,ada_dual_swiglu,240,79.29248,230,49152,128,,58,24,1
+b,gpu,ada_single_swiglu,240,41.71301,228,49152,128,,58,12,1
