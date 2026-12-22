@@ -153,29 +153,17 @@ fn reference_device(
     nvidia32 && (id == 0x2c19 || (ada && id == RTX_4080_SUPER)) && mma && shuffle && shared >= 41216
 }
 
-fn text_split_width(ada_rf: bool, m: usize, n: usize, k: usize) -> usize {
-    // Match the two BF16 partials observed for ModernBERT on SM89.
-    if ada_rf && matches!((m, n, k), (97..=128, 768, 3072)) {
-        1536
-    } else {
-        super::dispatch::text_interval(m, n, k)
-    }
+fn ada_text_split(ada_rf: bool, m: usize, n: usize, k: usize) -> bool {
+    ada_rf && matches!((m, n, k), (97..=128, 768, 3072))
 }
 
 #[test]
 fn ada_text_split_boundaries() {
     for m in 96..=129 {
-        let original = super::dispatch::text_interval(m, 768, 3072);
-        assert_eq!(text_split_width(false, m, 768, 3072), original);
-        assert_eq!(
-            text_split_width(true, m, 768, 3072),
-            if (97..=128).contains(&m) {
-                1536
-            } else {
-                original
-            }
-        );
-        assert_eq!(text_split_width(true, m, 768, 768), 0);
+        assert!(!ada_text_split(false, m, 768, 3072));
+        assert_eq!(ada_text_split(true, m, 768, 3072), (97..=128).contains(&m));
+        assert!(!ada_text_split(true, m, 768, 768));
+        assert!(!ada_text_split(true, m, 1280, 3072));
     }
 }
 
@@ -248,6 +236,7 @@ fn open_config(index: usize, small_mma: bool, requested_rf: bool) -> Result<Box<
             .unwrap_or_else(|_| if reference_rf { "efficient8" } else { "" }.to_owned());
         let welford = option("IRO_VULKAN_WELFORD", reference_rf);
         let rms = option("IRO_VULKAN_RMS1280", reference_rf);
+        let ada_rf = reference_rf && adapter.props.device_id == RTX_4080_SUPER;
         let mut engine = Box::new(Vulkan {
             profile: None,
             _instance: instance,
@@ -294,7 +283,7 @@ fn open_config(index: usize, small_mma: bool, requested_rf: bool) -> Result<Box<
             rf_split: option("IRO_VULKAN_RF_SPLIT", reference_rf),
             text_split: option("IRO_VULKAN_TEXT_SPLIT", reference_rf),
             dit_rope: option("IRO_VULKAN_ROPE", reference_rf),
-            legacy_gelu: std::env::var("IRO_VULKAN_GELU").as_deref() == Ok("legacy"),
+            legacy_gelu: std::env::var("IRO_VULKAN_GELU").map_or(ada_rf, |mode| mode == "legacy"),
             dit_split: option("IRO_VULKAN_DIT_SPLIT", reference_rf),
             vae: false,
 
@@ -1964,12 +1953,18 @@ impl Backend for Vulkan {
             let interval = if !short_mma || !self.round_linear || c != 0 {
                 0
             } else if self.text_split && n == 768 {
-                text_split_width(
+                if ada_text_split(
                     self.reference_rf && self.adapter.props.device_id == RTX_4080_SUPER,
                     m,
                     n,
                     k,
-                )
+                ) {
+                    // In-place split-K rounds only the first partial before addition.
+                    grid.constants[8] = 1;
+                    k / 2
+                } else {
+                    super::dispatch::text_interval(m, n, k)
+                }
             } else if self.dit_split {
                 super::dispatch::dit_interval(m, n, k)
             } else {
