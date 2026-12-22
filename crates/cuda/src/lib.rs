@@ -218,6 +218,8 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
             "packed_matrix_k8",
             "init_silu",
             "dual_swiglu",
+            "ada_dual_swiglu",
+            "ada_single_swiglu",
             "conv7_fused_half",
             "conv7_fused_tf32",
             "conv7_split_tf32",
@@ -356,6 +358,9 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         tf32_lt: None,
         fast_decode: (sm120 || tuned) && std::env::var("IRO_CUDA_DECODE").as_deref() != Ok("0"),
         ada_reference: r4 && packed_rf,
+        ada_swiglu_edges: r4
+            && packed_rf
+            && std::env::var("IRO_CUDA_SM89_SWIGLU_EDGES").as_deref() != Ok("0"),
         ada_panels: r4 && packed_rf && std::env::var("IRO_CUDA_SM89_PANELS").as_deref() != Ok("0"),
         ada_residual96: r4
             && packed_rf
@@ -981,6 +986,7 @@ struct Cuda {
     ada_flash: bool,
     ada_reference: bool,
     ada_panels: bool,
+    ada_swiglu_edges: bool,
     ada_residual96: bool,
     ada_encoder: bool,
     ada_mid_matrix: bool,
@@ -1584,6 +1590,10 @@ impl Cuda {
         if let Some(lut) = table {
             let (name, tile, height, threads) = if short {
                 ("short_swiglu", 32, 80, 64)
+            } else if rows == 1500 && self.ada_swiglu_edges {
+                ("ada_single_swiglu", 64, 128, 128)
+            } else if rows == 3000 && self.ada_swiglu_edges {
+                ("ada_dual_swiglu", 64, 128, 128)
             } else {
                 ("dual_swiglu", 64, 128, 128)
             };

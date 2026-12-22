@@ -1,9 +1,9 @@
 #if __CUDA_ARCH__ >= 800
-// One CTA computes 128 (or 96) rows by 128 output channels in four warps.
+// Four warps per CTA. X and W extents are in groups of 32 rows.
 // Each of the three K32 stages holds X and W in 16-byte chunks.
-template<int Fragments>
+template<int X,int W=4>
 struct UpStage {
-    uint4 x[32*Fragments][4], w[128][4];
+    uint4 x[32*X][4], w[32*W][4];
 };
 
 // An eight-row ldmatrix group spans all eight bank groups. The same
@@ -30,7 +30,7 @@ struct UpSource {
         int lane=threadIdx.x%32, warp=threadIdx.x/32;
         const unsigned short *w=warp%2 ? w3 : w1;
         #pragma unroll
-        for(int i=0;i<4;i++) {
+        for(int i=0;i<Fragments;i++) {
             int row=n+16*i+8*(warp/2)+lane/4;
             p[i]=w+(row<3680 ? row : 0)*1280+8*(lane%4);
             asm("mov.b64 %0, %0;" : "+l"(p[i]));
@@ -64,12 +64,12 @@ __device__ __forceinline__ void up_load(unsigned (&frag)[Fragments][4],
 // The packed square, gate, up and down projections all use the same K16
 // contraction order. Each caller supplies its own epilogue and reuses the
 // shared staging space after all asynchronous copies have been consumed.
-template<int K,int N,bool Dual=false,int Fragments>
-__device__ __forceinline__ void up_product(float (&acc)[Fragments][8][4],UpStage<Fragments> *stages,
+template<int K,int N,bool Dual=false,int Fragments,int X,int W>
+__device__ __forceinline__ void up_product(float (&acc)[Fragments][8][4],UpStage<X,W> *stages,
         const unsigned short *x,const unsigned short *w,int rows,
         int m,int n,int wm,int wn,const unsigned short *w3=nullptr) {
-    UpSource<Fragments> xs;
-    UpSource<4> ws;
+    UpSource<X> xs;
+    UpSource<W> ws;
     xs.init(x,m,rows,K);
     if(Dual) ws.init_dual(w,w3,n);
     else ws.init(w,n,N,K);
@@ -88,7 +88,7 @@ __device__ __forceinline__ void up_product(float (&acc)[Fragments][8][4],UpStage
     int read=0;
     #pragma unroll 1
     for(int s=0;s<K/32;s++) {
-        UpStage<Fragments> &cur=stages[read], &next=stages[read==0 ? 2 : read-1];
+        UpStage<X,W> &cur=stages[read], &next=stages[read==0 ? 2 : read-1];
         read=read==2 ? 0 : read+1;
         if(s<K/32-2) {
             xs.copy(next.x,(s+2)*32);
@@ -115,23 +115,23 @@ __device__ __forceinline__ void up_product(float (&acc)[Fragments][8][4],UpStage
     }
 }
 
-extern "C" __global__ void __launch_bounds__(128)
-dual_swiglu(unsigned short *out,const unsigned short *x,const unsigned short *w1,
-            const unsigned short *w3,int rows,const unsigned short *lut) {
-    __shared__ UpStage<4> tmp[3];
-    // Both grids have 58 column tiles and a multiple of six row tiles
-    // (12 or 36). Reuse the same two weight panels across each group.
-    int id=58*(blockIdx.y%6)+blockIdx.x;
-    int m=128*((blockIdx.y/6)*6+id%6), n=64*(id/6);
+template<int X,int W>
+__device__ __forceinline__ void swiglu_tile(UpStage<X,W> *tmp,unsigned short *out,
+        const unsigned short *x,const unsigned short *w1,const unsigned short *w3,
+        int rows,const unsigned short *lut,int m,int n) {
+    static_assert(W==4 || (X==4 && W==2), "unsupported dual tile");
     int warp=threadIdx.x/32, lane=threadIdx.x%32;
-    int wm=64*(warp/2), wn=64*(warp%2);
-    float acc[4][8][4]={};
+    // A single 64-column W panel holds 32 gate and 32 up channels.
+    // All four warps then advance along M, each covering 32 rows.
+    constexpr int fragments=W==2 ? 2 : X;
+    int wm=16*fragments*(W==2 ? warp : warp/2), wn=W==2 ? 0 : 64*(warp%2);
+    float acc[fragments][8][4]={};
     up_product<1280,3680,true>(acc,tmp,x,w1,rows,m,n,wm,wn,w3);
     __syncthreads();
     if(n+wn/2>=3680) return;
     unsigned *buf=(unsigned*)tmp+1024*warp;
     #pragma unroll
-    for(int i=0;i<4;i++) {
+    for(int i=0;i<fragments;i++) {
         #pragma unroll
         for(int h=0;h<2;h++) {
             int row=16*i+8*h+lane/4;
@@ -147,10 +147,49 @@ dual_swiglu(unsigned short *out,const unsigned short *x,const unsigned short *w1
     }
     __syncwarp();
     #pragma unroll
-    for(int i=0;i<8;i++) {
+    for(int i=0;i<2*fragments;i++) {
         int r=8*i+lane/4, row=m+wm+r;
         if(row<rows) *(uint4*)(out+row*3680+n+wn/2+lane%4*8)=((uint4*)buf)[4*r+up_slot(r,lane%4)];
     }
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+dual_swiglu(unsigned short *out,const unsigned short *x,const unsigned short *w1,
+            const unsigned short *w3,int rows,const unsigned short *lut) {
+    __shared__ UpStage<4> tmp[3];
+    // Reuse the same two weight panels across six adjacent row tiles.
+    int id=58*(blockIdx.y%6)+blockIdx.x;
+    int m=128*((blockIdx.y/6)*6+id%6), n=64*(id/6);
+    swiglu_tile(tmp,out,x,w1,w3,rows,lut,m,n);
+}
+
+// The last M tile needs 56 or 92 rows. The last N tile needs 32 outputs.
+// The corner takes the row path, which guards the unused column warps.
+template<int Bottom>
+__device__ __forceinline__ void ada_swiglu_tiles(unsigned short *out,const unsigned short *x,
+        const unsigned short *w1,const unsigned short *w3,int rows,const unsigned short *lut,int m,int n) {
+    __shared__ union {
+        UpStage<4> full[3];
+        UpStage<Bottom> bottom[3];
+        UpStage<4,2> right[3];
+    } tmp;
+    if(m+128>rows) swiglu_tile(tmp.bottom,out,x,w1,w3,rows,lut,m,n);
+    else if(n==3648) swiglu_tile(tmp.right,out,x,w1,w3,rows,lut,m,n);
+    else swiglu_tile(tmp.full,out,x,w1,w3,rows,lut,m,n);
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+ada_dual_swiglu(unsigned short *out,const unsigned short *x,const unsigned short *w1,
+                const unsigned short *w3,int rows,const unsigned short *lut) {
+    // Visit all 24 row tiles for each pair of weight panels.
+    int id=58*blockIdx.y+blockIdx.x;
+    ada_swiglu_tiles<2>(out,x,w1,w3,rows,lut,128*(id%24),64*(id/24));
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+ada_single_swiglu(unsigned short *out,const unsigned short *x,const unsigned short *w1,
+                  const unsigned short *w3,int rows,const unsigned short *lut) {
+    ada_swiglu_tiles<3>(out,x,w1,w3,rows,lut,128*blockIdx.y,64*blockIdx.x);
 }
 
 // The long Q, K, V and gate projections write packed BF16, while Wo and
