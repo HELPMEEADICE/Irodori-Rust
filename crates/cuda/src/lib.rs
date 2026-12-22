@@ -344,6 +344,7 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         half_lt: None,
         tf32_lt: None,
         fast_decode: sm120 && std::env::var("IRO_CUDA_DECODE").as_deref() != Ok("0"),
+        ada_cfg: r4 && packed_rf,
         ada_mid_matrix: r4
             && packed_rf
             && std::env::var("IRO_CUDA_SM89_MID_MATRIX").as_deref() != Ok("0"),
@@ -961,6 +962,7 @@ struct Cuda {
     ada_decode: bool,
     ada_three: bool,
     ada_flash: bool,
+    ada_cfg: bool,
     ada_mid_matrix: bool,
     ada_conv: bool,
     ada_split: bool,
@@ -2546,6 +2548,15 @@ impl Backend for Cuda {
     }
     fn prefer_masked_attention(&self) -> bool {
         self.supports_joint_k8() && std::env::var("IRO_CUDA_MASKED").as_deref() == Ok("1")
+    }
+    fn prefer_reference_cfg(&self) -> bool {
+        self.ada_cfg && self.supports_joint_k8()
+    }
+    fn prefer_condition_gaps(&self, later_keys: bool) -> bool {
+        self.prefer_masked_attention()
+            || later_keys
+                && self.prefer_reference_cfg()
+                && std::env::var_os("IRO_CUDA_MASKED").is_none()
     }
     fn prefer_encoder_attention(&self) -> bool {
         self.supports_joint_k8() && std::env::var("IRO_CUDA_ENCODER_K16").as_deref() == Ok("1")

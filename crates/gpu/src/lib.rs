@@ -216,6 +216,14 @@ pub trait Backend {
     fn prefer_masked_attention(&self) -> bool {
         false
     }
+    fn prefer_condition_gaps(&self, _has_caption_or_prefix: bool) -> bool {
+        self.prefer_masked_attention()
+    }
+    /// Preserve the reference branch sizes in alternating CFG, and the
+    /// positions of absent conditions before caption and prefix keys.
+    fn prefer_reference_cfg(&self) -> bool {
+        false
+    }
     /// Request masked_attention with empty spans for the all-valid patch
     /// mask used by the speaker and continuation encoders.
     fn prefer_encoder_attention(&self) -> bool {
