@@ -1,5 +1,28 @@
 # 性能与精度实测
 
+## SM89 双路 SwiGLU 正反交叉测量（c4169e9）
+
+2026-12-22，RTX 4080 SUPER SM89，驱动 621.14，NVRTC 13.3，cuBLASLt 130501。A 为前一轮 6a2b94e 的固定 CUDA Release，SHA256 前缀 0EF7E70021BD。B 为 c4169e9，前缀 230D68F3747B。两侧均为 IRO_CUDA_SM89_RF=1、BF16、codec_math=fp16_acc32、decoder_tf32_scope=off、FP32 解码存储和累加、40 步、48 kHz、6144 MiB。测量期间不替换程序，关闭诊断、追踪和哈希。独立进程串行调用 stress.ps1，外部采集整卡遥测。热请求含 GPU 同步和读回，排除启动、预热及写盘。
+
+官方 long 用 benchmarks/long.txt，无参考音频，60 秒共 2880000 样本。表中单位为 ms，每列单独取中位数。正向每组预热 2 次、测 5 次，反向预热 3 次、测 15 次。两轮使用同一对程序，分别在轮内核对种子。合并行按全部热请求重新取中位数。
+
+| 顺序 | 每版请求数 | A 采样 | B 采样 | A 解码 | B 解码 | A 总计 | B 总计 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| A/B/B/A | 10 | 405.448 | 399.477 | 142.784 | 142.193 | 550.728 | 542.351 |
+| B/A/A/B | 30 | 407.105 | 400.912 | 143.525 | 143.124 | 551.007 | 544.488 |
+| 合并 | 40 | 406.998 | 400.652 | 143.503 | 142.981 | 551.007 | 543.950 |
+
+两轮采样分别减少 5.972 和 6.193 ms，端到端分别降低 1.52% 和 1.18%。候选最快 536.453 ms，最大 554.385 ms，未达到 500 ms。未改解码，解码差异按波动处理。两版 long 应用池保留峰值 2051771112 字节，CUDA 分配池保留峰值 2147483648 字节。整卡利用率至少 90% 时各组 SM 频率中位数 2370–2542.5 MHz，包含预热，桌面未隔离。
+
+standard 短文本 60 秒的端到端为 547.202 → 543.681 ms。short 的 1–5 秒中位数增加 0.191–1.024 ms，这些时长没有使用新的 SwiGLU 入口。未对短句做反向复测。详见[全时长](benchmarks/sm89-swiglu.csv)、[反向长句](benchmarks/sm89-swiglu-reverse.csv)、[逐次长句](benchmarks/sm89-swiglu-long.csv)、[生产图](PROFILING.md)和[微测](OPTIMIZATION.md)。
+
+```powershell
+./benchmarks/sm89-r4.ps1 -Base $A -Exe $B -Out $Out1 -Runs 5 -Warmup 2 -Cases long,short,standard -BaseRevision 6a2b94e -Revision c4169e9 -BothFp16
+./benchmarks/sm89-r4.ps1 -Base $A -Exe $B -Out $Out2 -Runs 15 -Warmup 3 -Cases long -Reverse -BaseRevision 6a2b94e -Revision c4169e9 -BothFp16
+python -B benchmarks/sm89-decoder.py $Out1 $Csv1
+python -B benchmarks/sm89-decoder.py $Out2 $Csv2
+```
+
 ## SM89 长句采样交叉复测（6a2b94e）
 
 2026-12-22，RTX 4080 SUPER SM89，驱动 621.14，cuBLASLt 130501。A 固定为上次解锁后的 ad8c251 程序，SHA256 前缀 F566F18A50B3，B 为 6a2b94e，前缀 0EF7E70021BD。两侧均为 CUDA 单端、IRO_CUDA_SM89_RF=1、BF16、FP32 编解码存储、codec_math=fp16_acc32、decoder_tf32_scope=off、40 步、48 kHz、6144 MiB。正式 long 使用 benchmarks/long.txt，无参考音频，60 秒共 2880000 样本。独立进程串行测量，含 GPU 等待和读回，不含预热、启动和写盘。关闭诊断、追踪和哈希，外部采集整卡遥测。

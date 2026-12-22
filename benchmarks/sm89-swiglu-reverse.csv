@@ -1,0 +1,3 @@
+case,seconds,version,n,codec_math,decoder_tf32_scope,sample_ms,max_sample_ms,decode_ms,max_decode_ms,total_ms,max_total_ms,app_reserved_peak_bytes,app_active_peak_bytes,cuda_pool_peak_bytes,cuda_used_peak_bytes,rss_peak_bytes,driver_used_peak_bytes
+long,60,a,30,fp16_acc32,off,407.105,421.641,143.525,157.989,551.007,580.076,2051771112,1580041252,2147483648,2119011048,3521990656,3616014336
+long,60,b,30,fp16_acc32,off,400.912,408.913,143.124,148.685,544.488,554.385,2051771112,1580041252,2147483648,2119011048,3522605056,3616014336
