@@ -69,8 +69,10 @@ fn replay_linear(dir: &Path) -> Result<()> {
         let mut out = vec![0; 4 * m * n];
         g.download(y, &mut out)?;
         let different = out
-            .chunks_exact(4)
-            .zip(expected.chunks_exact(2))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(expected.as_chunks::<2>().0)
             .filter(|(a, b)| a[..2] != [0, 0] || a[2..] != b[..])
             .count();
         let mut replay = vec![0; out.len()];
