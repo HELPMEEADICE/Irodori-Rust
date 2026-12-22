@@ -367,10 +367,6 @@ pub trait Backend {
     fn fixed_fp16_window(&self) -> bool {
         false
     }
-    /// Allow automatic selection independently of explicit FP16 support.
-    fn prefer_fp16_decoder(&self) -> bool {
-        true
-    }
     /// True after the backend has successfully prepared the mixed decoder.
     fn decoder_fp16_ready(&self) -> bool {
         false

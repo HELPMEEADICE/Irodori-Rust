@@ -2210,9 +2210,6 @@ impl Cuda {
 }
 
 impl Backend for Cuda {
-    fn prefer_fp16_decoder(&self) -> bool {
-        self.sm120
-    }
     fn fixed_fp16_window(&self) -> bool {
         true
     }
@@ -2226,7 +2223,11 @@ impl Backend for Cuda {
                 "FP16 decoder requires SM120 or a validated SM89 configuration, with TF32 off"
             );
             if self.half_lt.is_none() {
-                self.half_lt = Some(lt::Decoder::open(true)?);
+                let decoder = lt::Decoder::open(true)?;
+                if self.ada_half {
+                    decoder.check_ada_layouts()?;
+                }
+                self.half_lt = Some(decoder);
             }
         }
         if self.decoder_fp16 != enabled {

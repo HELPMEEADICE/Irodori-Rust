@@ -346,10 +346,7 @@ impl Device {
         self.pool.borrow().backend.decoder_fp16_ready()
     }
     pub fn configure_auto_decoder(&mut self) -> Result<()> {
-        if self.dtype() == "bf16"
-            && self.pool.borrow().backend.prefer_fp16_decoder()
-            && self.prepare_fp16_decoder(true)?
-        {
+        if self.dtype() == "bf16" && self.prepare_fp16_decoder(true)? {
             return Ok(());
         }
         self.configure_decoder(self.supports_decoder_tf32())
