@@ -158,14 +158,26 @@ pub fn prepare_reference(
     ensure_max: bool,
     seconds: f64,
 ) -> Result<Vec<f32>> {
-    prepare_reference_filtered(path, normalize_db, ensure_max, seconds, false)
+    prepare_reference_filtered(
+        path,
+        normalize_db,
+        ensure_max,
+        seconds,
+        ReferenceFilter::Separate,
+    )
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum ReferenceFilter {
+    Separate,
+    Fused,
+    Ada,
 }
 pub(crate) fn prepare_reference_filtered(
     path: &Path,
     normalize_db: Option<f32>,
     ensure_max: bool,
     seconds: f64,
-    fused_fir: bool,
+    filter: ReferenceFilter,
 ) -> Result<Vec<f32>> {
     let (mut mono, rate) = if path
         .extension()
@@ -183,7 +195,7 @@ pub(crate) fn prepare_reference_filtered(
     };
     if let Some(db) = normalize_db {
         ensure!(db.is_finite(), "invalid target loudness");
-        let gain = ((db - integrated_lufs(&x, fused_fir)) * (std::f32::consts::LN_10 / 20.)).exp();
+        let gain = ((db - integrated_lufs(&x, filter)) * (std::f32::consts::LN_10 / 20.)).exp();
         for v in &mut x {
             *v *= gain;
         }
@@ -319,7 +331,25 @@ fn resample(x: &[f32], src: usize) -> Vec<f32> {
 /// 48 kHz K-weighting coefficients from the reference pyloudnorm Meter.
 /// Use torchaudio's single-precision direct-form I IIR, not the FIR
 /// approximation used when audiotools receives GPU tensors.
-fn integrated_lufs(x: &[f32], fused_fir: bool) -> f32 {
+fn integrated_lufs(x: &[f32], filter: ReferenceFilter) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    if filter == ReferenceFilter::Ada && std::is_x86_feature_detected!("fma") {
+        // SAFETY: the runtime feature check covers this function only.
+        return unsafe { ada_lufs(x) };
+    }
+    measure_lufs(x, filter != ReferenceFilter::Separate, false)
+}
+
+// On Windows GNU the generic fmaf call can differ from hardware FMA.
+// Keep the rest of the executable compatible with older CPUs.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "fma")]
+unsafe fn ada_lufs(x: &[f32]) -> f32 {
+    measure_lufs(x, true, true)
+}
+
+#[inline(always)]
+fn measure_lufs(x: &[f32], fused_fir: bool, round_blocks: bool) -> f32 {
     const HOP: usize = RATE / 10;
     const BLOCK: usize = 4 * HOP;
     let mut y = x.to_vec();
@@ -346,7 +376,16 @@ fn integrated_lufs(x: &[f32], fused_fir: bool) -> f32 {
     let energies: Vec<_> = y
         .windows(BLOCK)
         .step_by(HOP)
-        .map(|w| w.iter().map(|&v| f64::from(v * v)).sum::<f64>() / BLOCK as f64)
+        .map(|w| {
+            let sum = w.iter().map(|&v| f64::from(v * v)).sum::<f64>();
+            // AudioTools stores block energies and the gated mean in FP32
+            // before applying the channel gains and log10 in FP64.
+            if round_blocks {
+                f64::from(sum as f32 * (BLOCK as f32).recip())
+            } else {
+                sum / BLOCK as f64
+            }
+        })
         .collect();
     let mean_above = |threshold: f64| {
         let mut sum = 0.;
@@ -354,10 +393,17 @@ fn integrated_lufs(x: &[f32], fused_fir: bool) -> f32 {
         for &v in &energies {
             if v > threshold {
                 sum += v;
+                if round_blocks {
+                    sum = f64::from(sum as f32);
+                }
                 count += 1;
             }
         }
-        sum / count.max(1) as f64
+        if round_blocks {
+            f64::from(sum as f32 / count.max(1) as f32)
+        } else {
+            sum / count.max(1) as f64
+        }
     };
     let absolute = 10f64.powf((-70. + 0.691) / 10.);
     let relative = 0.1 * mean_above(absolute);
@@ -456,12 +502,16 @@ mod tests {
             (48000, -28.6464),
             (57123, -28.65773),
         ] {
-            for fused in [false, true] {
+            for fused in [
+                ReferenceFilter::Separate,
+                ReferenceFilter::Fused,
+                ReferenceFilter::Ada,
+            ] {
                 let actual = integrated_lufs(&x[..n], fused);
                 assert!((actual - expected).abs() < 0.001, "{actual} vs {expected}");
             }
         }
-        assert_eq!(integrated_lufs(&[0.; 800], false), -70.);
+        assert_eq!(integrated_lufs(&[0.; 800], ReferenceFilter::Separate), -70.);
     }
     #[test]
     #[ignore = "set IRODORI_GOLDEN to a tools/golden/capture.py output directory"]

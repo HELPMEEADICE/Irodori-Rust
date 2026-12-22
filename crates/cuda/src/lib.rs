@@ -2532,6 +2532,9 @@ impl Backend for Cuda {
     fn reference_schedule(&self) -> bool {
         self.reference && self.mixed && !self.fp16
     }
+    fn ada_reference_audio(&self) -> bool {
+        self.ada_reference && self.reference_schedule()
+    }
     fn packed_mlp_min_rows(&self) -> usize {
         1
     }

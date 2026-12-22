@@ -360,6 +360,9 @@ pub trait Backend {
     fn reference_schedule(&self) -> bool {
         false
     }
+    fn ada_reference_audio(&self) -> bool {
+        false
+    }
     /// Support must include device capability and driver overrides.
     fn supports_decoder_tf32(&self) -> bool {
         false
