@@ -152,7 +152,7 @@ Invoke-RestMethod http://127.0.0.1:9880/healthz
 
 - **默认配置：** BF16 主模型、FP32 编解码权重存储、`auto` 自动解码数学模式、40 步 RF、独立 CFG、线性时间表、48 kHz 单声道输出（每秒 25 帧，单段上限 60 秒）。
 - **自动混合精度解码（`--decoder-math auto`）：**
-  - 在已验证支持的 **CUDA**（SM 12.0 且通过 cuBLASLt HMMA 检查）与 **Vulkan**（支持 FP16 协作矩阵的参考调度设备）上，BF16 主模型默认在 DACVAE 解码中使用 `fp16_acc32`（FP16 乘法、FP32 累加）。
+  - 在已验证支持的 **CUDA**（SM 12.0 或 RTX 4080 SUPER [SM89, cuBLASLt 130501] 且通过 cuBLASLt HMMA 检查）与 **Vulkan**（支持 FP16 协作矩阵的参考调度设备）上，BF16 主模型默认在 DACVAE 解码中使用 `fp16_acc32`（FP16 乘法、FP32 累加）。
   - 不满足条件时，CUDA 优先回落到 `tf32`（支持时）或 `fp32`，Vulkan 回落到 `fp32`。
   - 需要严格 FP32 解码可加 `--decoder-math fp32`；主模型也需 FP32 可再加 `--dtype fp32`。
   - 优先级：命令行参数 > 环境变量 `IRO_CUDA_TF32=0/1` > `config.yaml`。启动日志与 `/healthz` 中的 `codec_math` 会显示实际生效的模式。

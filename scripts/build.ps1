@@ -41,6 +41,7 @@ try {
         if(Test-Path -LiteralPath $item){$files+=$item}
     }
     if ($Backend -ne 'vulkan') {
+        $files+=@("benchmarks/sm89-decoder.csv","benchmarks/sm89-decoder-layers.csv","benchmarks/sm89-decoder-numerics.csv")
         $files+=@("benchmarks/sm89-rf-long.csv","benchmarks/sm89-rf-layers.csv")
         foreach($report in 'performance','profile','numerics','ablation','plans','kernels','details') {
             $files+="benchmarks/sm89-r4-$report.csv"
