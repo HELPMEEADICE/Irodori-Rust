@@ -24,6 +24,9 @@ python -B tools/golden/ada_matrix.py @common --golden "$T/extra" --boundaries --
 python -B tools/golden/ada_matrix.py @common --golden "$T/clone" --clone-long
 python -B tools/golden/ada_matrix.py @common --golden "$T/clone" --clone-long --compact --exe $Exe --out "$T/voice"
 python -B tools/golden/check_ada_long.py "$T/gold/long" "$T/main/long"
+foreach($s in 5,20){
+    python -B tools/golden/check_ada_long.py "$T/gold/standard$s" "$T/main/standard$s" --seconds $s
+}
 $extra=@()
 foreach($s in 'standard2','standard5','standard10','standard15','standard20','standard30','standard45','standard60','long','passage','seed'){
     $extra+=@('--also',"$T/gold/$s","$T/rf/$s","0")
