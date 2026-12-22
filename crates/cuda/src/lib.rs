@@ -217,6 +217,12 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
             "init_silu",
             "dual_swiglu",
             "conv7_fused_half",
+            "conv7_fused_tf32",
+            "conv7_split_tf32",
+            "conv1_skip_tf32",
+            "col2im_ada4",
+            "conv7_weights_tf32",
+            "conv7_snake_input_tf32",
             "short_qkv",
             "short_swiglu",
             "long_qkv",
@@ -344,6 +350,10 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         ada_flash: r4 && packed_rf && std::env::var("IRO_CUDA_SM89_K8").as_deref() != Ok("0"),
         ada_three: r4 && std::env::var("IRO_CUDA_SM89_M3").as_deref() != Ok("0"),
         ada_decode,
+        ada_split: ada_decode && std::env::var("IRO_CUDA_SM89_SPLIT_CONV7").as_deref() != Ok("0"),
+        ada_point: ada_decode && std::env::var("IRO_CUDA_SM89_CONV1").as_deref() != Ok("0"),
+        ada_col: ada_decode && std::env::var("IRO_CUDA_SM89_COL2IM").as_deref() != Ok("0"),
+        ada_conv: ada_decode && std::env::var("IRO_CUDA_SM89_CONV7").as_deref() != Ok("0"),
         fused_conv7: sm120 && std::env::var("IRO_CUDA_FUSED_CONV7").as_deref() != Ok("0"),
         mixed: false,
         fp16: major < 8,
@@ -952,6 +962,10 @@ struct Cuda {
     ada_three: bool,
     ada_flash: bool,
     ada_mid_matrix: bool,
+    ada_conv: bool,
+    ada_split: bool,
+    ada_point: bool,
+    ada_col: bool,
     fused_conv7: bool,
     mixed: bool,
     fp16: bool,
@@ -986,10 +1000,10 @@ macro_rules! measure {
 }
 
 macro_rules! launch {
-    ($s:expr,$name:literal,$count:expr,$($arg:expr),+ $(,)?) => {{
+    ($s:expr,$name:expr,$count:expr,$($arg:expr),+ $(,)?) => {{
         launch!(@block $s,$name,$count,256,$($arg),+);
     }};
-    (@block $s:expr,$name:literal,$count:expr,$block:expr,$($arg:expr),+ $(,)?) => {{
+    (@block $s:expr,$name:expr,$count:expr,$block:expr,$($arg:expr),+ $(,)?) => {{
         let block=$block;
         let cfg=LaunchConfig{grid_dim:(($count).div_ceil(block) as u32,1,1),block_dim:(block as u32,1,1),shared_mem_bytes:0};
         // Signatures correspond to kernels/ops.cu. All device addresses are
@@ -1762,7 +1776,20 @@ impl Cuda {
         self.packed = None;
         let half = self.decoder_fp16;
         let bytes = if half { 2 } else { 4 };
-        let fused = snake.filter(|_| half && self.fused_conv7);
+        // Use the reduction order observed for each cuBLAS shape. The
+        // 14400x384 window uses three 896-element FP32 partial sums.
+        let tf = match (channels, rows) {
+            (96, 22528 | 33280 | 48000 | 66048) | (192, 11264 | 16640 | 24000 | 33024) => {
+                self.ada_conv
+            }
+            (384, 14400) => self.ada_split,
+            _ => false,
+        } && !half
+            && self.reference_schedule()
+            && self.decoder_tf32 == DecoderTf32::All
+            && snake.is_some()
+            && self.tf32_lt.is_none();
+        let fused = snake.filter(|_| half && self.fused_conv7 || tf);
         let temp_bytes = if fused.is_some() { 0 } else { 4 * output };
         let weights = self.workspace(bytes * (wlen + input) + temp_bytes)?;
         let packed = weights + (wlen * bytes) as u64;
@@ -1773,6 +1800,8 @@ impl Cuda {
         }
         if half {
             launch!(self, "conv7_weights_half", wlen, weights, w, wlen as u32, c);
+        } else if tf {
+            launch!(self, "conv7_weights_tf32", wlen, weights, w, wlen as u32, c);
         } else {
             launch!(self, "conv7_weights", wlen, weights, w, wlen as u32, c);
         }
@@ -1795,9 +1824,14 @@ impl Cuda {
                     dilation as u32
                 );
             } else if let Some([alpha, _]) = snake {
+                let pack = if tf {
+                    "conv7_snake_input_tf32"
+                } else {
+                    "conv7_snake_input"
+                };
                 launch!(
                     self,
-                    "conv7_snake_input",
+                    pack,
                     input,
                     packed,
                     x,
@@ -1836,10 +1870,15 @@ impl Cuda {
                     block_dim: (128, 1, 1),
                     shared_mem_bytes: 0,
                 };
-                let target = y + (start * channels * 2) as u64;
-                measure!(self, "conv7_fused_half", Call::Kernel, unsafe {
+                let target = y + (start * channels * bytes) as u64;
+                let kernel = match (tf, channels) {
+                    (true, 384) => "conv7_split_tf32",
+                    (true, _) => "conv7_fused_tf32",
+                    _ => "conv7_fused_half",
+                };
+                measure!(self, kernel, Call::Kernel, unsafe {
                     self.stream
-                        .launch_builder(&self.f["conv7_fused_half"])
+                        .launch_builder(&self.f[kernel])
                         .arg(&target)
                         .arg(&packed)
                         .arg(&weights)
@@ -2323,6 +2362,33 @@ impl Backend for Cuda {
         let skip = self.fp(x, len)?;
         let bias = self.fp(b3, channels)?;
         let c = channels as i32;
+        if self.ada_point
+            && self.reference_schedule()
+            && temp != out
+            && self.decoder_tf32 == DecoderTf32::All
+            && !self.decoder_fp16
+            && self.tf32_lt.is_none()
+            && matches!((rows, channels), (66048, 96) | (14400, 384))
+        {
+            let cfg = LaunchConfig {
+                grid_dim: (rows.div_ceil(64) as u32, (channels / 96) as u32, 1),
+                block_dim: (128, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            measure!(self, "conv1_skip_tf32", Call::Kernel, unsafe {
+                self.stream
+                    .launch_builder(&self.f["conv1_skip_tf32"])
+                    .arg(&y)
+                    .arg(&h)
+                    .arg(&w)
+                    .arg(&bias)
+                    .arg(&skip)
+                    .arg(&(rows as u32))
+                    .arg(&c)
+                    .launch(cfg)?;
+            });
+            return Ok(true);
+        }
         // Preserve the FP32 bias and skip order for both compute modes.
         let (name, compute) = if self.decoder_tf32.pointwise(channels) {
             ("conv1_tf32", CUBLAS_COMPUTE_32F_FAST_TF32)
@@ -3537,19 +3603,41 @@ impl Cuda {
                     pad <= i32::MAX as usize - rows && size(&[stride])? <= i32::MAX as usize - k,
                     "invalid transpose conv stride or padding"
                 );
-                launch!(
-                    self,
-                    "col2im",
-                    len,
-                    y,
-                    x,
-                    len as u32,
-                    input as u32,
-                    channels as u32,
-                    k as u32,
-                    stride as u32,
-                    pad as u32
-                );
+                let tiled = self.ada_col
+                    && self.reference_schedule()
+                    && self.decoder_tf32 == DecoderTf32::All
+                    && matches!(
+                        (rows, input, channels, k, stride, pad),
+                        (14400, 1440, 384, 20, 10, 5) | (1440, 120, 768, 24, 12, 6)
+                    );
+                let (name, grid, threads) = if tiled {
+                    // Include the final half-stride from the last input.
+                    (
+                        "col2im_ada4",
+                        ((input + 1).div_ceil(4) as u32, channels as u32 / 32, 1),
+                        stride * 32,
+                    )
+                } else {
+                    ("col2im", (len.div_ceil(256) as u32, 1, 1), 256)
+                };
+                let cfg = LaunchConfig {
+                    grid_dim: grid,
+                    block_dim: (threads as u32, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                measure!(self, name, Call::Kernel, unsafe {
+                    self.stream
+                        .launch_builder(&self.f[name])
+                        .arg(&y)
+                        .arg(&x)
+                        .arg(&(len as u32))
+                        .arg(&(input as u32))
+                        .arg(&(channels as u32))
+                        .arg(&(k as u32))
+                        .arg(&(stride as u32))
+                        .arg(&(pad as u32))
+                        .launch(cfg)?;
+                });
             }
             Op::Transpose { rows, d } => {
                 let len = size(&[rows, d])?;
