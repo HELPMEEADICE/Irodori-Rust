@@ -1,5 +1,44 @@
 # 开发进度
 
+## RTX 4080 SUPER 第四轮（2026-12-22）
+
+从 main 的 f44ae9f 新建本地 codex/cuda-sm89-r4 分支。以原第三轮高速程序 lt1 对比本轮 35904c3。RTX 4080 SUPER，SM 8.9，驱动 621.14，CUDA 13.3，cuBLASLt 130501，Rust stable 1.97 x64 GNU。保留原始 Python、模型、历史产物和 Cargo.lock。新结果放在独立目录，不推送或合并。
+
+- 正式 long 使用 60 秒、40 步、48 kHz、BF16、FP32 解码存储和累加、codec_math=tf32、decoder_tf32_scope=all。每版两组各预热 2 次、测 12 次，A/B/B/A。总中位数 1010.863→836.140 ms，采样 683.394→611.652 ms，解码 327.981→224.515 ms，最大值 861.241 ms。低于 1000 和 900 ms，仍未到 800 ms，采样未到 600 ms。1 秒尾延迟和初始化未改善。详见[完整矩阵](PERFORMANCE.md)。
+- 2c2e554、ed3b630 实现 TF32 残差与单声道输出、七点及点卷积、前两级转置卷积重排。a9b3201 按本机重新校准投影，f794760 处理双分支投影、前缀复用及注意力，6f35abe 改单分支残差投影分块。854b8c3、015a8e7 和 35904c3 修正条件掩码、参考编码和 128 token 归约。ddfc44f、ace93e3 补充回放和边界检查，3f34d98 归档结果。见[消融](OPTIMIZATION.md)和[生产图](PROFILING.md)。
+- [同噪声回放](NUMERICAL_VALIDATION.md)共 30 项，5308 个编码和采样检查点与本机 PyTorch 2.10.0+cu128 逐位相同。无参考 long 的 FP32 音频与 WAV 和原第三轮一致。参考克隆和部分条件的输出有意修正，原始阈值未变。跨 SM120 的 long WAV 余弦仍约 0.96041，未达 0.995。本机未重跑物理 SM120 和 Vulkan 全矩阵。未覆盖所有声音长度、条件组合、库版本或其他 Ada 型号。
+- 格式、离线 Clippy、模型核验、CUDA 实卡测试及接缝回归通过。TF32 的额外分块 1024、2048 在 50、120、121、208、449、1500 帧的最大误差为零。21 次原序列和追加 12 次长短交替的独立回放各发生 117 次回收，开关前后每次 FP32、WAV SHA256 均相同。
+- 仍需显式设 `IRO_CUDA_SM89_RF=1` 或用 CUDA 包内的 `start-cuda-sm89.cmd`。RF 打开时另设 `IRO_CUDA_SM89_R4=0` 可回到第三轮。清除 RF 或设为 0 恢复原默认 GPU 路径。设备、库和各算子限制见 [CUDA 说明](crates/cuda/README.md)。打包时不含模型、声音、追踪或本地配置覆盖。使用原模型目录设置 IRODORI_MODELS。
+
+### 独立包验收
+
+独立 CUDA 包由 a39f084 收录的脚本构建。ZIP 的 83 个条目逐一校验 SHA256，通过四个 x64 文件的依赖检查。ZIP SHA256 为 `7C1607D6E3440F3E488CADA5ED5F8C28AD6201B57434D427A19C0FC772BDD429`。默认和 RF 两种模式分别在仅有 Windows 系统目录的子进程 PATH 中完成真实合成、16 个服务任务、15 项 HTTP 矩阵、WebSocket 取消和超限、监控 IPC 与退出。开发侧另用 websockets 15.0.1，运行包不依赖该模块。未手动操作监控窗口。
+
+发行包另做 long 交叉测量，每版 20 次，第三轮中位数 1017.904 ms，独立包 848.813 ms，P95 877.795 ms，最大值 883.030 ms。带参考声音的 1312 次顺序哈希、独立初始噪声、严格解码及开关回退的结果见[开关对照](NUMERICAL_VALIDATION.md)。后续优先检查双路 SwiGLU 和联合 QKV 的寄存器与访存开销，扩展参考长度、条件组合和不同 Ada 设备验证。保留跨代失败项。
+
+### 开发复现
+
+开发机需配置 CUDA_PATH、CUDA 13.3 的库搜索路径、glslangValidator 和 IRODORI_MODELS。将基线和候选程序分别冻结到独立目录。下列 $Tag 和 $Out 每次使用新值。$Voice 指向既有的参考 WAV，$Noise 为 long 的原始噪声，$Prev 为已含参考编码修正的 6f35abe。数值、性能、实卡回归和冒烟依次运行，不可重叠。Golden 与 SDPA 的完整命令见[开发验证](tools/golden/README.md)。
+
+```powershell
+cargo fmt --all -- --check
+cargo-clippy clippy --workspace --all-targets --offline -- -D warnings
+./scripts/test.ps1 -CheckModels
+./scripts/test.ps1 -Backend cuda -GPU
+./scripts/build.ps1 -Backend cuda -ReleaseId $Tag -Zip
+$Pkg="dist/$Tag/irodori-cuda"
+$Exe="$Pkg/irodori.exe"
+./benchmarks/sm89-r4.ps1 -Base $Base -Exe $Exe -Out "$Out/formal" -Runs 12
+./benchmarks/check-long.ps1 -Base $Prev -Exe $Exe -Backend cuda -Voice $Voice -Noise $Noise -DecoderMath tf32 -Sm89RF -Out "$Out/ordered"
+$env:IRO_CUDA_SM89_RF='1'
+./benchmarks/check-reuse.ps1 -Backend cuda -Exe $Exe -Out "$Out/reuse" -DecoderMath tf32
+Remove-Item Env:IRO_CUDA_SM89_RF
+./tools/smoke-package.ps1 -Backend cuda -ReleaseId $Tag -Models $env:IRODORI_MODELS -OutputDirectory "$Out/smoke" -Sm89RF -DecoderMath tf32
+python -B tools/api/smoke.py --backend cuda --exe $Exe --models $env:IRODORI_MODELS --decoder-math tf32 --matrix --source $Voice --sm89-rf --out "$Out/api"
+```
+
+旧阶段的硬件、策略与结果按原日期保留。
+
 ## TF32 自动选择发行版（2026-12-17）
 
 代码 `01420b1`，构建标识 `phase2-tf32-win64`。先看[自动选择实测](benchmarks/phase2-tf32-auto.csv)、[九项模式切换](benchmarks/phase2-tf32-switch.csv)、[HTTP](benchmarks/phase2-tf32-http.csv)和[分层回归](benchmarks/phase2-tf32-checks.csv)。`8b45d69` 已记录验收，`52939af` 切换自动模式，`01420b1` 让显式严格模式跳过 TF32 初始化。前一发行包和失败数据均保留。未在 AMD 实机或物理 6 GiB GPU 上验收。后续可研究参考编码舍入、FP32 主模型扩大 TF32 范围、冷启动与首请求耗时。

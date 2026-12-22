@@ -1,5 +1,41 @@
 # CUDA 后端
 
+## SM89 第四轮开关与兼容范围
+
+本轮仍为显式选择。以 `IRO_CUDA_SM89_RF=1` 开启参考调度，在设备名为 NVIDIA GeForce RTX 4080 SUPER、计算能力 8.9、cuBLASLt 版本整数 130501 时启用第四轮。运行时使用 Rust、CUDA 和 cuBLAS。发行包 `start-cuda-sm89.cmd` 仅为本次启动设置 RF。普通 `start-cuda.cmd` 未设置该变量。请在干净进程中选择下表配置，修改后重启服务。
+
+| 选择 | 效果 |
+|---|---|
+| 不设 `IRO_CUDA_SM89_RF` 或设为 0 | 原默认 CUDA GPU 路径 |
+| `IRO_CUDA_SM89_RF=1` 且 `IRO_CUDA_SM89_R4=0` | 第三轮高速路径，含原先的边界误差 |
+| `IRO_CUDA_SM89_RF=1` | 适用设备上的第四轮，未支持形状保留已有 GPU 实现 |
+| `IRO_CUDA_RF=0` | 关闭 CUDA 参考调度，也影响其他 CUDA 架构 |
+
+诊断开关仅在启动前设置。以下选项取 0 可逐项排除候选。未单独验证的开关组合不可作为正式成绩。
+
+- `IRO_CUDA_SM89_M3` 控制 3000 行长投影和首层共享，`IRO_CUDA_SM89_RESIDUAL96` 控制 1500 行的 96 行残差投影。
+- `IRO_CUDA_SM89_K8` 控制合格长形状的成对 K8 乘加，`IRO_CUDA_SM89_MID_MATRIX` 控制中等序列矩阵注意力。
+- `IRO_CUDA_SM89_PROJECTIONS` 控制本机校准的投影调度，`IRO_CUDA_SM89_UP` 单独控制零工作区上投影。
+- `IRO_CUDA_SM89_ENCODER` 控制 DACVAE 参考编码器。文本、说话人归约与上下文掩码仍随 R4 调度选择，完整退回请设 `IRO_CUDA_SM89_R4=0`。
+- `IRO_CUDA_DECODE` 控制快速解码。独立开关为 `IRO_CUDA_SM89_CONV7`、`IRO_CUDA_SM89_SPLIT_CONV7`、`IRO_CUDA_SM89_CONV1`、`IRO_CUDA_SM89_COL2IM`。只对白名单窗口使用新增 TF32 融合，主干 BF16，解码乘法 TF32，存储与累加 FP32。严格基线显式用 `--decoder-math fp32`。
+
+设备名、库及形状限制只约束本轮优化。原有第三轮 RF 实验选择仍按原规则。例如其他 Ada 型号显式开启 RF 并不表示已通过本轮验收。禁止将断言或单算子结果外推到其他芯片或驱动。实验数据见[第四轮计时](../../benchmarks/sm89-r4-performance.csv)和[逐场景数值](../../benchmarks/sm89-r4-numerics.csv)。
+
+### 第四轮算子回归
+
+先按 [Golden 回放](../../tools/golden/README.md)生成 12 层 Q/K/V 与 cuBLASLt 输入。开发构建需有 NVRTC。在本机按下面顺序串行执行，保持默认算法选择，不要设置 IRO_CUDA_TF32_FIXED。实测 7610 个合成线性投影的普通执行和图回放均与参考 BF16 位模式一致。这些探针覆盖切换区间，不能代替真实模型的逐层对照。
+
+```powershell
+$env:IRO_CUDA_SM89_RF='1'
+$env:IRO_CUDA_TEST_ADA_REPLAY=(Resolve-Path "$T/sdpa").Path
+$env:IRO_CUDA_SM89_FIXTURES=(Resolve-Path "$T/lt").Path
+python -B tools/golden/ada_lt.py --log "$T/lt/lt.log" --csv "$T/plans.csv"
+foreach($op in 'ada_projection','ada_project96','ada_flash_r4','ada_encoder','ada_norm','ada_decoder'){
+    cargo test --release --locked --offline -p iro-cuda --test $op -- --include-ignored --nocapture --test-threads=1
+    if($LASTEXITCODE){throw $op}
+}
+```
+
 使用 cudarc 动态加载 Driver API 与 cuBLAS，在单个私有流上执行。所有卷积、权重归一化、类型转换、采样、噪声生成都由 GPU 完成。模型层保持时间轴在前的连续布局。权重投影使用行主序 X[m,k]、W[n,k]，按列主序 Wᵀ X 交给 cuBLAS。DACVAE 使用 FP32 存储与累加，解码可单独选择乘法精度。
 
 ## 解码乘法精度
