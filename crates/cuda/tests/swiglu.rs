@@ -34,28 +34,40 @@ fn swiglu_before_down_projection() -> Result<()> {
     }
     let s = ctx.new_stream()?;
     let blas = CudaBlas::new(s.clone())?;
-    let src = concat!(
-        include_str!("../kernels/ops.cu"),
-        "\n",
-        include_str!("../kernels/flash.cu"),
-        "\n",
-        include_str!("../kernels/up.cu"),
-        r#"
+    let compile = |up: &str| -> Result<_> {
+        let src = [
+            include_str!("../kernels/ops.cu"),
+            include_str!("../kernels/flash.cu"),
+            up,
+            r#"
 KERNEL reference_silu(unsigned short *out) {
     unsigned short i=blockIdx.x*256+threadIdx.x;
     float v=unpack_value(i,0);
     out[i]=to_bf(v/(1.f+expf(-v)));
 }
-"#
-    );
-    let module = ctx.load_module(compile_ptx_with_opts(
-        src,
-        CompileOptions {
-            arch: Some("compute_80"),
-            fmad: Some(false),
-            ..Default::default()
-        },
-    )?)?;
+"#,
+        ]
+        .join("\n");
+        Ok(ctx.load_module(compile_ptx_with_opts(
+            &src,
+            CompileOptions {
+                arch: Some("compute_80"),
+                fmad: Some(false),
+                ..Default::default()
+            },
+        )?)?)
+    };
+    let module = compile(include_str!("../kernels/up.cu"))?;
+    // Compare the same edge-aware entry point across revisions. Keep the
+    // previous module alive until all its graph replays have completed.
+    let previous = if cc == (8, 9) {
+        std::env::var_os("IRO_CUDA_TEST_SWIGLU_BASE")
+            .map(|path| compile(&std::fs::read_to_string(path)?))
+            .transpose()?
+    } else {
+        None
+    };
+    let profile = std::env::var("IRO_CUDA_PROFILE").as_deref() == Ok("1");
     let mut lut = s.alloc_zeros::<u16>(65536)?;
     let mut expected = s.alloc_zeros::<u16>(65536)?;
     let cfg = LaunchConfig {
@@ -150,10 +162,24 @@ KERNEL reference_silu(unsigned short *out) {
             ((8, 9), 3000) => Some("ada_dual_swiglu"),
             _ => None,
         };
-        for name in std::iter::once("dual_swiglu").chain(candidate) {
+        let baseline = match (&previous, candidate) {
+            (Some(old), Some(symbol)) => (old, symbol, "previous"),
+            _ => (&module, "dual_swiglu", "dual_swiglu"),
+        };
+        for (image, symbol, name) in
+            std::iter::once(baseline).chain(candidate.map(|symbol| (&module, symbol, symbol)))
+        {
             // Overwrite the previous result before testing every eager launch.
             gemm(g, yp)?;
-            let kernel = module.load_function(name)?;
+            let kernel = image.load_function(symbol)?;
+            if profile {
+                eprintln!(
+                    "SWIGLU_RESOURCES,{name},{m},{},{},{}",
+                    kernel.num_regs()?,
+                    kernel.local_size_bytes()?,
+                    kernel.shared_size_bytes()?
+                );
+            }
             let cfg = LaunchConfig {
                 grid_dim: (58, m.div_ceil(128) as u32, 1),
                 block_dim: (128, 1, 1),
@@ -186,7 +212,7 @@ KERNEL reference_silu(unsigned short *out) {
             assert!(s.clone_dtoh(&out)? == reference, "{name} graph M={m}");
             graphs.push((name, graph));
         }
-        if candidate.is_some() && std::env::var("IRO_CUDA_PROFILE").as_deref() == Ok("1") {
+        if candidate.is_some() && profile {
             for round in 0..44 {
                 for j in 0..2 {
                     let (name, graph) = &graphs[(round + j) % 2];
