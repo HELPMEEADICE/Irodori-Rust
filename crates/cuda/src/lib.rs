@@ -134,6 +134,8 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
             "\n",
             include_str!("../kernels/conv7.cu"),
             "\n",
+            include_str!("../kernels/ada_encoder.cu"),
+            "\n",
             include_str!("../kernels/short.cu")
         ),
         nvrtc::CompileOptions {
@@ -228,6 +230,7 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
             "long_qkv",
             "long_wo",
             "long_down",
+            "ada_encoder",
             "head_matrix_k8",
             "head_packed_matrix_k8",
             "ada_head_packed_matrix_k8",
@@ -285,6 +288,8 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
     };
     let packed_rf = sm120 || ada && reference && ada_rf.as_deref() == Ok("1");
     let ada_decode = r4 && packed_rf && std::env::var("IRO_CUDA_DECODE").as_deref() != Ok("0");
+    let ada_encoder =
+        r4 && packed_rf && std::env::var("IRO_CUDA_SM89_ENCODER").as_deref() != Ok("0");
     let flash = std::env::var("IRO_CUDA_FLASH");
     Ok(Box::new(Cuda {
         profile: Profile::open(&stream),
@@ -319,7 +324,10 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         ),
         velocity,
         ada_lt,
-        encoder: if sm120 && std::env::var("IRO_CUDA_ENCODER_LT").as_deref() == Ok("1") {
+        ada_encoder,
+        encoder: if ada_encoder
+            || sm120 && std::env::var("IRO_CUDA_ENCODER_LT").as_deref() == Ok("1")
+        {
             match lt::Encoder::open() {
                 Ok(handle) => Some(handle),
                 Err(e) => {
@@ -963,6 +971,7 @@ struct Cuda {
     ada_three: bool,
     ada_flash: bool,
     ada_cfg: bool,
+    ada_encoder: bool,
     ada_mid_matrix: bool,
     ada_conv: bool,
     ada_split: bool,
@@ -2562,7 +2571,19 @@ impl Backend for Cuda {
         self.supports_joint_k8() && std::env::var("IRO_CUDA_ENCODER_K16").as_deref() == Ok("1")
     }
     fn prefer_encoder_linear(&self) -> bool {
-        self.encoder.is_some()
+        self.encoder.is_some() && (!self.ada_encoder || self.mixed && !self.fp16)
+    }
+    fn encoder_weight_norm(&mut self, out: Id, v: Id, g: Id, rows: usize, d: usize) -> Result<()> {
+        let old = self.weight_norm;
+        if self.ada_encoder
+            && self.prefer_encoder_linear()
+            && std::env::var_os("IRO_CUDA_WEIGHT_NORM").is_none()
+        {
+            self.weight_norm = true;
+        }
+        let result = self.run(Op::WeightNorm { rows, d }, out, v, g, 0);
+        self.weight_norm = old;
+        result
     }
     fn encoder_linear(
         &mut self,
@@ -2572,6 +2593,9 @@ impl Backend for Cuda {
         bias: Id,
         shape: [usize; 3],
     ) -> Result<bool> {
+        if !self.prefer_encoder_linear() {
+            return Ok(false);
+        }
         let Some(encoder) = &self.encoder else {
             return Ok(false);
         };
@@ -2591,6 +2615,37 @@ impl Backend for Cuda {
         self.packed = None;
         if let Some(p) = &mut self.profile {
             p.tag("EncoderLinear", shape);
+        }
+        // Later strided convolutions use different FP32 K orders even
+        // with split-K disabled. Keep the channel/tap order of DACVAE.
+        if self.ada_encoder
+            && self.mixed
+            && !self.fp16
+            && m <= 7680
+            && n.is_multiple_of(64)
+            && k.is_multiple_of(16)
+            && (n >= 256 || k >= 1024)
+            && (x | w) & 15 == 0
+        {
+            let grid = size(&[m.div_ceil(32), n / 64])?;
+            let cfg = LaunchConfig {
+                grid_dim: (grid as u32, 1, 1),
+                block_dim: (128, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            measure!(self, "ada_encoder", Call::Kernel, unsafe {
+                self.stream
+                    .launch_builder(&self.f["ada_encoder"])
+                    .arg(&y)
+                    .arg(&x)
+                    .arg(&w)
+                    .arg(&bias)
+                    .arg(&(m as u32))
+                    .arg(&(n as u32))
+                    .arg(&(k as u32))
+                    .launch(cfg)?;
+            });
+            return Ok(true);
         }
         let used;
         measure!(self, "lt_encoder", Call::Blas, unsafe {

@@ -718,6 +718,14 @@ impl Device {
     pub(crate) fn prefer_encoder_linear(&self) -> bool {
         self.pool.borrow().backend.prefer_encoder_linear()
     }
+    pub(crate) fn encoder_weight_norm(&self, v: &T, g: &T) -> Result<T> {
+        let y = self.empty(v.rows, v.d)?;
+        let mut p = self.pool.borrow_mut();
+        p.stats.dispatches += 1;
+        p.backend
+            .encoder_weight_norm(y.id(), v.id(), g.id(), v.rows, v.d)?;
+        Ok(y)
+    }
     pub(crate) fn encoder_linear(&self, x: &T, w: &T, b: &T) -> Result<Option<T>> {
         ensure!(x.d == w.d && b.len() == w.rows, "encoder linear shape");
         let y = self.empty(x.rows, w.rows)?;

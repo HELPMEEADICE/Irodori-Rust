@@ -609,7 +609,10 @@ impl Device {
             && std::env::var("IRO_ALTERNATING_SPLIT").map_or(reference_cfg, |v| v == "1");
         let batch_cfg = !separate && bf16_flag("IRO_BATCH_CFG");
         let direct_branch = self.direct_branch(noise.rows);
-        let later_keys = c.voice.is_some() || c.style.is_some() || c.prefix.is_some();
+        // Dropping text still leaves speaker keys in branch two. Their
+        // original offsets determine the BF16 softmax tile boundaries.
+        let later_keys =
+            c.speaker.is_some() || c.voice.is_some() || c.style.is_some() || c.prefix.is_some();
         let restore_gaps = reference && self.prefer_condition_gaps(later_keys);
         let widths = [
             c.text.rows.max(c.plain.as_ref().map_or(0, |v| v.rows)),

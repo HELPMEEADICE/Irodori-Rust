@@ -34,7 +34,11 @@ impl Device {
             let g = self.raw(true, &format!("{key}.weight_g"), false, false)?;
             let (rows, d) = (v.rows, v.d);
             ensure!(g.len() == rows, "weight norm mismatch {key}");
-            let w = self.op(rows, d, Op::WeightNorm { rows, d }, &v, Some(&g), None)?;
+            let w = if key.starts_with("encoder.") || key == "quantizer.in_proj" {
+                self.encoder_weight_norm(&v, &g)?
+            } else {
+                self.op(rows, d, Op::WeightNorm { rows, d }, &v, Some(&g), None)?
+            };
             if transpose {
                 self.op(d, rows, Op::Transpose { rows, d }, &w, None, None)
             } else {
