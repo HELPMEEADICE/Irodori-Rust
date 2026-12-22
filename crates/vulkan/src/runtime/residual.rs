@@ -77,6 +77,15 @@ impl Vulkan {
             "residual buffer alias"
         );
         let len = rows.checked_mul(channels).context("residual size")?;
+        // Bound FP32 submissions at a residual pair boundary. A large
+        // decoder command buffer produced multi-second stalls on SM89.
+        if self.decode_batch != 0
+            && self.pending >= self.decode_batch
+            && self.reference_schedule()
+            && !self.vae
+        {
+            self.sync()?;
+        }
         ensure!(
             len > 0 && len <= u32::MAX as usize,
             "invalid residual length"

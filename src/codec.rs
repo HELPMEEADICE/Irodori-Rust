@@ -206,9 +206,7 @@ impl Device {
         // Stage 2 dilated residuals need 39 rows and tail tiles need 16.
         // Keep 64 on either interior edge. Cropping after transposed
         // convolution retains its full context and the true signal ends.
-        let (left, right) = if self.decoder_window(step) == 0
-            && std::env::var("IRO_TRIM_STAGE2").as_deref() == Ok("1")
-        {
+        let (left, right) = if self.decoder_window(step) == 0 && self.trim_stage2() {
             (
                 (skip * 120).saturating_sub(64),
                 ((z.rows - skip - keep) * 120).saturating_sub(64),

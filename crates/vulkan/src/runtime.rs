@@ -59,6 +59,8 @@ struct Vulkan {
     fp16: bool,
     small_mma: bool,
     reference_rf: bool,
+    decode_batch: usize,
+    replay_batch: u32,
     pack_gate: bool,
     cta_gate: bool,
     cta_down: bool,
@@ -303,6 +305,19 @@ fn open_config(index: usize, small_mma: bool, requested_rf: bool) -> Result<Box<
             fp16: false,
             small_mma,
             reference_rf,
+            decode_batch: if ada_rf {
+                std::env::var("IRO_VULKAN_DECODE_BATCH")
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(32)
+            } else {
+                0
+            },
+            replay_batch: if ada_rf && option("IRO_VULKAN_SINGLE_REPLAY", true) {
+                1
+            } else {
+                2
+            },
             pack_gate: option(
                 "IRO_VULKAN_MLP_PACK",
                 reference_rf && option("IRO_VULKAN_CTA", true),
@@ -957,6 +972,12 @@ impl Vulkan {
         if !self.prefer_packed_mlp() || !(min_rows..=self.packed_mlp_max_rows()).contains(&rows) {
             return Ok(false);
         }
+        // The wide down shader cannot combine split-K partials.
+        if self.pipelines[SHORT_DOWN] == vk::Pipeline::null()
+            && self.projection_interval(rows, 1280, 3680) != 0
+        {
+            return Ok(false);
+        }
         ensure!(out != x && !weights.contains(&out), "MLP output alias");
         let [input, output] = [self.arena.view(x)?, self.arena.view(out)?];
         let [gate, up, down] = weights;
@@ -1039,9 +1060,7 @@ impl Vulkan {
             let mut project = grid(MLP_DOWN, 1280, 3680, 1280 / 64);
             let (interval, tail) = projection_plan(self.ada_rf(), rows, 1280, 3680);
             project.constants[8] = tail;
-            if (self.cta_down && self.use_mid_projection(rows, SHORT_DOWN))
-                || (interval != 0 && self.pipelines[SHORT_DOWN] != vk::Pipeline::null())
-            {
+            if (self.cta_down && self.use_mid_projection(rows, SHORT_DOWN)) || interval != 0 {
                 project.constants[7] = interval as u32;
                 // The gate writes packed BF16. Only the final tile reads
                 // padding in scratch, and short.comp masks those stores.
@@ -1658,7 +1677,7 @@ impl Backend for Vulkan {
         };
         // Keep submissions bounded for WDDM and avoid accumulating many
         // secondary command buffers in a single driver batch.
-        if self.replays >= 2 {
+        if self.replays >= self.replay_batch {
             self.sync()?;
         }
         self.record()?;
@@ -1705,6 +1724,9 @@ impl Backend for Vulkan {
     }
     fn prefer_compact_tail(&self) -> bool {
         self.adapter.nvidia32
+    }
+    fn prefer_trim_stage2(&self) -> bool {
+        self.ada_rf() && self.reference_schedule() && !self.vae
     }
     fn prefer_residual7(&self) -> bool {
         self.reference_schedule()
@@ -1964,6 +1986,8 @@ impl Backend for Vulkan {
                 && n == 1280
                 && k == 1280
                 && c == 0
+                && (self.projection_interval(m, n, k) == 0
+                    || self.pipelines[SHORT_PROJ] != vk::Pipeline::null())
                 && (((16..=288).contains(&m) && self.pipelines[SHORT_PROJ] != vk::Pipeline::null())
                     || (1024..=3000).contains(&m)
                     || (self.short_mlp && (289..1024).contains(&m))
@@ -1984,8 +2008,7 @@ impl Backend for Vulkan {
                     self.enqueue(pack, [packed, buffers[1], buffers[1], buffers[1]])?;
                     if m <= 288
                         || (self.use_mid_projection(m, SHORT_PROJ) && self.cta_projection)
-                        || (self.projection_interval(m, n, k) != 0
-                            && self.pipelines[SHORT_PROJ] != vk::Pipeline::null())
+                        || self.projection_interval(m, n, k) != 0
                     {
                         grid.shader = SHORT_PROJ;
                         grid.groups = [1280 / 32, tiles, 1];
@@ -2021,7 +2044,9 @@ impl Backend for Vulkan {
                     super::dispatch::text_interval(m, n, k)
                 }
             } else if self.dit_split {
-                self.projection_interval(m, n, k)
+                let (interval, tail) = projection_plan(self.ada_rf(), m, n, k);
+                grid.constants[9] = tail;
+                interval
             } else {
                 0
             };
@@ -2038,7 +2063,10 @@ impl Backend for Vulkan {
                 && k % 16 == 0
                 && m.div_ceil(32) <= 65535
             {
-                let short = rf_split || interval != 0 || (short_mma && m <= 128 && n / 16 <= 65535);
+                let short = rf_split
+                    || interval != 0
+                    || grid.constants[9] != 0
+                    || (short_mma && m <= 128 && n / 16 <= 65535);
                 let (tm, tn) = if short { (16, 16) } else { (32, 64) };
                 grid.constants[7] = if rf_split { 192 } else { interval as u32 };
                 grid.shader = SHADERS.len() + usize::from(short);

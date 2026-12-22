@@ -31,7 +31,11 @@ void main(){
         // Consuming it at the end changes every MMA rounding boundary.
         // Mask the unused A half and keep the B load inside the row.
         uint stop=p[7]!=0?min(boundary,k):k;
-        uint start=narrowTail?t:min(t,k-16);
+        // Keep the same K64 traversal when packed MLP is unavailable.
+        uint width=p[7]!=0?p[7]:k;
+        uint begin=t;
+        if(p[9]!=0) begin=t-p[9]+(t<stop-width+p[9]?width:0u);
+        uint start=narrowTail?begin:min(begin,k-16);
         uint next=narrowTail?min(t+16,stop):t+(((stop-t)&8u)!=0 ? 8u : 16u);
         if(!narrowTail) coopMatLoad(w,b,(col*k+start)/2,k/2,gl_CooperativeMatrixLayoutColumnMajor);
         [[unroll]] for(uint i=0;i<2;i++){
@@ -48,7 +52,7 @@ void main(){
                 W[addr]=valid?b[idx]:0u;
                 W[addr+1]=valid?b[idx+1]:0u;
             }
-            vec4 inputVal=r<m && colA>=t && colA<next?a[(r*k+colA)/4]:vec4(0.);
+            vec4 inputVal=r<m && colA>=begin && colA<begin+(next-t)?a[(r*k+colA)/4]:vec4(0.);
             uvec4 bits=floatBitsToUint(inputVal);
             uvec4 rounded=bits+0x7fffu+((bits>>16)&1u);
             rounded=mix(rounded,uvec4(0x7fc00000u),isnan(inputVal));
