@@ -7,7 +7,12 @@ from pathlib import Path
 
 
 def load(root, group, case):
-    math, scope = ("tf32", "all") if group.startswith("a") else ("fp16_acc32", "off")
+    config = json.loads((root / "config.json").read_text(encoding="utf-8-sig"))
+    def expected(key):
+        mode = config[key]
+        return mode[group[0]] if isinstance(mode, dict) else mode
+
+    math, scope = expected("codec_math"), expected("decoder_tf32_scope")
     rows = []
     file = root / f"{case}-{group}" / f"cuda-{case}.jsonl"
     for line in file.read_text(encoding="utf-8-sig").splitlines():

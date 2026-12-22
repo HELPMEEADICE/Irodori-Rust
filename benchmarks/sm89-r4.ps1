@@ -6,6 +6,7 @@ param(
     [Parameter(Mandatory)][string]$Out,
     [ValidateSet('long','standard','short','15')][string[]]$Cases=@('long','standard','15'),
     [switch]$AutoFp16,
+    [switch]$BothFp16,
     [ValidateRange(5,100)][int]$Runs=8,
     [ValidateRange(2,50)][int]$Warmup=2,
     [string]$BaseRevision,
@@ -13,6 +14,7 @@ param(
     [switch]$Reverse
 )
 $ErrorActionPreference='Stop'
+if ($AutoFp16 -and $BothFp16) {throw 'Choose one decoder comparison'}
 if (Test-Path -LiteralPath $Out) {throw 'Use a new output directory'}
 if (Get-ChildItem Env:IRO_*) {throw 'Run in a clean environment without IRO_* overrides'}
 $bins=@{a=(Resolve-Path $Base).Path; b=(Resolve-Path $Exe).Path}
@@ -38,7 +40,10 @@ $config=@{cases=$Cases; order=$groups; runs=$Runs; warmup=$Warmup; revisions=@{a
   binaries=$hash; libraries=$libraries; long=(Get-FileHash "$PSScriptRoot/long.txt").Hash
   steps=40; sample_rate=48000; dtype='bf16'; codec='fp32'; codec_math='tf32'
   decoder_tf32_scope='all'; IRO_CUDA_SM89_RF='1'}
-if($AutoFp16){
+if($BothFp16){
+    $config.codec_math='fp16_acc32'
+    $config.decoder_tf32_scope='off'
+} elseif($AutoFp16){
     $config.codec_math=@{a='tf32';b='fp16_acc32'}
     $config.decoder_tf32_scope=@{a='all';b='off'}
 }
@@ -50,8 +55,8 @@ try {
         foreach ($group in $groups) {
             $id=$group.Substring(0,1)
             $binary=$bins[$id]
-            $half=$AutoFp16 -and $id -eq 'b'
-            $mode=if($half){'auto'}else{'tf32'}
+            $half=$BothFp16 -or ($AutoFp16 -and $id -eq 'b')
+            $mode=if($BothFp16){'fp16_acc32'}elseif($half){'auto'}else{'tf32'}
             $expected=if($half){'fp16_acc32'}else{'tf32'}
             $scope=if($half){'off'}else{'all'}
             $cycles=if($case -eq 'short'){4}else{$Warmup}
