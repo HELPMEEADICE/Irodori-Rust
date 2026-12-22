@@ -320,6 +320,9 @@ impl Device {
     pub fn reference_schedule(&self) -> bool {
         self.dtype() == "bf16" && self.pool.borrow().backend.reference_schedule()
     }
+    pub(crate) fn ada_reference_audio(&self) -> bool {
+        self.dtype() == "bf16" && self.pool.borrow().backend.ada_reference_audio()
+    }
     pub fn configure_decoder(&mut self, tf32: bool) -> Result<()> {
         self.decoder_scope = if tf32 {
             let mut pool = self.pool.borrow_mut();

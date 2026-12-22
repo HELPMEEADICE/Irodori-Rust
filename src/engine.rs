@@ -116,11 +116,15 @@ fn trim(z: &[f32], r: &Request) -> usize {
 impl Engine {
     // Validate the whole reference path before changing arithmetic on another
     // device. On Vulkan the FMA input still fails the continuation regression.
-    fn fused_fir(&self) -> bool {
-        std::env::var("IRO_LUFS_FMA").map_or_else(
-            |_| self.backend == "cuda" && self.d.reference_schedule(),
-            |s| s == "1",
-        )
+    fn reference_filter(&self) -> audio::ReferenceFilter {
+        use audio::ReferenceFilter::*;
+        match std::env::var("IRO_LUFS_FMA") {
+            Ok(v) if v != "1" => Separate,
+            _ if self.d.ada_reference_audio() => Ada,
+            Ok(_) => Fused,
+            _ if self.backend == "cuda" && self.d.reference_schedule() => Fused,
+            _ => Separate,
+        }
     }
     #[allow(clippy::too_many_arguments)]
     pub fn open(
@@ -246,9 +250,9 @@ impl Engine {
             .unwrap_or(120.)
             .min(120.);
         let cap = (limit * 25.).ceil() as usize;
-        let fused = self.fused_fir();
+        let filter = self.reference_filter();
         let mut key = format!(
-            "{:?}:{}:{}:{fused}",
+            "{:?}:{}:{}:{filter:?}",
             r.ref_normalize_db, r.ref_ensure_max, limit
         );
         for p in paths {
@@ -269,7 +273,7 @@ impl Engine {
                     r.ref_normalize_db,
                     r.ref_ensure_max,
                     limit,
-                    fused,
+                    filter,
                 )
             })?;
             let mut z = self
@@ -388,7 +392,7 @@ impl Engine {
                 Some(-16.),
                 true,
                 120.,
-                self.fused_fir(),
+                self.reference_filter(),
             )?)?;
             c.offset = z.rows.min(1500 - frames);
             c.prefix =

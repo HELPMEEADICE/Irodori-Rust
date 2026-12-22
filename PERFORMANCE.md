@@ -1,5 +1,19 @@
 # 性能与精度实测
 
+## SM89 参考音频修正的主线集成复测（5c97110）
+
+A 为 7f5c6ad，B 为集成版 5c97110，固定 CUDA 单端 release 程序的 SHA256 前缀分别为 CA05FABB3BB2 和 736A72D165BB。RTX 4080 SUPER、SM89、驱动 621.14、NVRTC 13.3.33、cuBLASLt 130501。两版使用相同 CUDA 内核，IRO_CUDA_SM89_RF=1，BF16、codec_math=fp16_acc32、decoder_tf32_scope=off、40 步、48 kHz。官方 benchmarks/long.txt，60 秒纯文本，不经过参考语音预处理。
+
+运行 benchmarks/sm89-r4.ps1 -Cases long -BothFp16 -Warmup 3 -Runs 6，反向加 -Reverse。每组独立进程，两轮分别使用新目录，关闭诊断、事件、时间戳及追踪。表内为各项中位数。
+
+| 顺序 | 每版热请求 | 采样 A / B ms | 解码 A / B ms | 总计 A / B ms |
+|---|---:|---:|---:|---:|
+| ABBA | 12 | 416.510 / 417.033 | 155.142 / 152.684 | 570.665 / 563.774 |
+| BAAB | 12 | 408.441 / 410.778 | 146.358 / 148.208 | 556.189 / 559.945 |
+| 合并 | 24 | 410.304 / 413.433 | 149.331 / 148.686 | 560.159 / 563.208 |
+
+[逐次数据](benchmarks/sm89-stable-long.csv)及[分轮统计和内存峰值](benchmarks/sm89-stable-summary.csv)。本次合并中位数增加 3.049 ms（0.54%），两轮方向相反。历史 543.950 ms 为另一轮测量，本次未复现。两轮未采用的内核实验见[实验归档](OPTIMIZATION.md)。
+
 ## SM89 双路 SwiGLU 正反交叉测量（c4169e9）
 
 2026-12-22，RTX 4080 SUPER SM89，驱动 621.14，NVRTC 13.3，cuBLASLt 130501。A 为前一轮 6a2b94e 的固定 CUDA Release，SHA256 前缀 0EF7E70021BD。B 为 c4169e9，前缀 230D68F3747B。两侧均为 IRO_CUDA_SM89_RF=1、BF16、codec_math=fp16_acc32、decoder_tf32_scope=off、FP32 解码存储和累加、40 步、48 kHz、6144 MiB。测量期间不替换程序，关闭诊断、追踪和哈希。独立进程串行调用 stress.ps1，外部采集整卡遥测。热请求含 GPU 同步和读回，排除启动、预热及写盘。
