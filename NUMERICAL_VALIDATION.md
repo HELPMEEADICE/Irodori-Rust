@@ -1,5 +1,25 @@
 # 同噪声数值验证
 
+## SM89 双路 SwiGLU 同噪声复验（c4169e9）
+
+RTX 4080 SUPER，驱动 621.14，cuBLASLt 130501，IRO_CUDA_SM89_RF=1，BF16、40 步、48 kHz，codec_math=fp16_acc32，decoder_tf32_scope=off。沿用下节同卡严格解码 Python Golden，以 tools/golden/ada_matrix.py --compact --decoder-math fp16_acc32 逐项从外部噪声回放生产与追踪。原阈值未调整。
+
+- 23 项全部通过，4149/4149 个编码和采样检查点逐位相同，最终潜变量最大差 0。72 个短输入解码检查点最大相对 L2 为 0.001825（向上取整）。FP32 音频最大差 0.002493，WAV 最大差 0.002503，最低余弦 0.999999722。覆盖标签、参考、交替引导和续写。三句自动及固定时长均为 177 帧，续写 92160 样本。
+- 23 份生产 WAV 分别与追踪 WAV 及上轮 6a2b94e 的生产 WAV 逐字节一致。按原始顺序比较的追踪 SHA256 全部相同。两轮 matrix.csv 哈希均为 ff098790dea4a828bd0845452db748968d7b2407d0ab1316e715f8e0aee0312f，逐项数据同[矩阵](benchmarks/sm89-decoder-numerics.csv)前 23 行。
+- 60 秒 long 使用与下节相同的 110 token 输入和 seed 42 噪声，163 个检查点逐位相同，含 40 个速度和 41 个状态。相对 Python 的 WAV 余弦 0.999999908。生产 WAV 共 2880000 样本，SHA256 为 ef30b043f49a33b83662cd948ff4f903c0304e8af4c3ac164aa9e72624773c0c。抽听第 51–58 秒，语句停顿清楚，未听到明显爆音。未做全句盲听，未复测其他 GPU。
+
+scripts/test.ps1 -Backend cuda -GPU 通过。另以 BACKEND=cuda、IRO_TEST_VAE=1 运行 decoder_fp16_seams，103、106、119、120、121、207、208、209、449、1500 帧全局及接缝最大差均为零。check-reuse.ps1 -Backend cuda -DecoderMath fp16_acc32 的 21 个请求发生 3 次回收，开关两侧 FP32 及 WAV 哈希全部一致，CSV 与上轮逐字节相同。以上诊断未用于正式计时。
+
+## SM89 长投影网格复验（6a2b94e）
+
+RTX 4080 SUPER，驱动 621.14，cuBLASLt 130501，IRO_CUDA_SM89_RF=1，BF16、40 步、48 kHz，codec_math=fp16_acc32、decoder_tf32_scope=off。用 tools/golden/ada_matrix.py --compact --decoder-math fp16_acc32 和本机原有严格 FP32 解码 Python Golden，逐例读取外部噪声，分别执行生产和追踪。原阈值不变。23 项与[上轮矩阵](benchmarks/sm89-decoder-numerics.csv)前 23 行完全一致，包含 BF16 标签、参考音频、续写、交替引导和三句时长。未重跑其他 GPU。
+
+- 4149/4149 编码及采样检查点逐位相同，最终潜变量最大差 0。72 个短输入解码层中相对 L2 最大 0.001825（向上取整）。完整矩阵中 FP32 音频最大差 0.002493，WAV 最大差 0.002503，最低余弦 0.999999722。三句自动及固定时长均为 177 帧，续写 92160 样本。
+- 全部 23 份生产 WAV 与追踪 WAV、解锁后 ad8c251 的生产 WAV 逐字节相同。逐例有序追踪哈希与上轮 FP16_ACC32 矩阵相同。long 用 110 个文本 token、seed 42，外部噪声 SHA256 为 0ee9cad7d3cbad7bc9223cae8fc2644cd9b064cc93b0186cc2277f8b6ea5d960，163 项逐位相同，含 40 个速度与 41 个状态，WAV 余弦 0.999999908。抽听候选第 25–30 秒，停顿清楚，未听到明显爆音。未做全句盲听。
+- check-reuse.ps1 -Backend cuda -DecoderMath fp16_acc32 的 21 请求触发 3 次回收。开关两侧的 FP32 及 WAV 哈希全部一致，回收 CSV 与上轮相同。哈希诊断未用于计时。
+
+scripts/test.ps1 -Backend cuda -GPU 通过。另以 BACKEND=cuda、IRO_TEST_VAE=1 运行 decoder_fp16_seams，确认使用 fp16_acc32。103、106、119、120、121、207、208、209、449、1500 帧的全局及接缝最大差均为零。
+
 ## RTX 4080 SUPER 的 FP16_ACC32 验收
 
 2026-12-22，候选 b0857a0，BF16 主干，40 步，48 kHz。用 8636fa1 的 `tools/golden/ada_matrix.py --compact --decoder-math fp16_acc32` 回放本卡第四轮 23 组严格解码 Golden，均设 `IRO_CUDA_SM89_RF=1`。每组读取外部噪声并独立执行生产和追踪。见[逐项数据](benchmarks/sm89-decoder-numerics.csv)及[逐层误差](benchmarks/sm89-decoder-layers.csv)。

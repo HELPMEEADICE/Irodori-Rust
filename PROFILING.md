@@ -1,5 +1,35 @@
 # 第二阶段实测与瓶颈排序
 
+## SM89 双路 SwiGLU 按形状拆分（c4169e9）
+
+RTX 4080 SUPER SM89，驱动 621.14，NVRTC 13.3，cuBLASLt 130501。A 为上轮固定的 6a2b94e，B 为 c4169e9。两侧都用 RF、BF16、codec_math=fp16_acc32、decoder_tf32_scope=off，官方 long 60 秒、40 步、48 kHz。各启动一次 Nsight Systems 的 CUDA Graph 节点诊断，预热一次，取两次 11520000 字节音频读回之间的一次请求。使用下文命令并将 --decoder-math 改为 fp16_acc32，汇总时用 `python -B benchmarks/profile-sm89.py A.sqlite B.sqlite grid.csv --by-grid`。默认不传 --by-grid 保留旧的按符号汇总。
+
+| 行数 | 网格 | 各版调用数 | A 累计 ms | B 累计 ms | 降幅 |
+|---|---|---:|---:|---:|---:|
+| 3000 | 58×24 | 240 | 83.341 | 79.292 | 4.86% |
+| 1500 | 58×12 | 240 | 42.669 | 41.713 | 2.24% |
+| 合计 | | 480 | 126.010 | 121.005 | 3.97% |
+
+[内核明细](benchmarks/sm89-swiglu-shapes.csv)中 A 的两个网格共用 dual_swiglu。上轮 126.022 ms 是两者之和。B 的 3000 行用 ada_dual_swiglu，1500 行用 ada_single_swiglu。两者仍做门控和上投影。3000 行每线程仍为 230 个寄存器，1500 行从 230 降至 228，共享内存均为 48 KiB。一次带追踪的请求只用于定位和确认调度，正式结果见[交叉计时](PERFORMANCE.md)。
+
+## SM89 解锁后 BF16 采样定位（ad8c251）
+
+2026-12-22，RTX 4080 SUPER，621.14，NVRTC 13.3，cuBLASLt 130501。复用上轮正式 B 程序。按下节 Nsight Systems 命令改用 --decoder-math fp16_acc32，RF=1，官方 long 60 秒，40 步，48 kHz，codec_math=fp16_acc32，decoder_tf32_scope=off。按两次完整音频读回之间的内核分组，得到[热请求明细](benchmarks/sm89-panels-profile.csv)。历史 423.936 ms 来自独立的无追踪计时，不能直接减去本次诊断时间。
+
+| 采样内核 | 调用次数 | GPU 累计 ms |
+|---|---:|---:|
+| 双路 SwiGLU | 480 | 121.681 |
+| QKV 和门控联合投影 | 480 | 85.379 |
+| 主注意力 ada_head_packed_matrix_k8 | 624 | 61.592 |
+| 下投影含 96 行版 | 407 | 53.990 |
+| 输出投影含 96 行版 | 444 | 25.295 |
+| QKV 归一化与旋转打包 | 720 | 12.485 |
+| 打包 AdaLN | 960 | 9.510 |
+
+其中 3000 行双路上投影 240 次、80.405 ms，3000 行联合投影 222 次、54.467 ms，3000 行下投影 198 次、34.889 ms。四类融合投影合计 286.345 ms。主机等待与 GPU 重叠，库内核的混合符号未归入上表。详见[筛选](OPTIMIZATION.md)和[交叉测量](PERFORMANCE.md)。
+
+明细中的 a 为 ad8c251，b 为 6a2b94e。后者在生产图中确实将 222 次 3000 行联合投影改为 24×10×4，198 次 3000 行下投影改为 24×10×1，209 次 1500 行下投影改为 16×10×1。3000 行联合投影累计 52.938 ms，下投影 35.089 ms。单次诊断未复现下投影微测的全部收益。双路 SwiGLU 仍占 126.022 ms，是最大的单项。
+
 ## SM89 第四轮生产图诊断
 
 2026-12-22，RTX 4080 SUPER SM89，WDDM 621.14，CUDA 13.3，cuBLASLt 130501。诊断用官方 long，无参考音频，60 秒、40 步、48 kHz，BF16，FP32 存储和累加，codec_math=tf32，decoder_tf32_scope=all。[Nsight Systems 明细](benchmarks/sm89-r4-profile.csv) 中 a 是冻结的第三轮 lt1，b 是 6f35abe 的 96 行投影候选。最终 35904c3 又修正了冷请求的文本 LayerNorm，正式成绩另见 [PERFORMANCE.md](PERFORMANCE.md)。

@@ -6,8 +6,12 @@ import sys
 from pathlib import Path
 
 
-def load(root, group, case):
-    math, scope = ("tf32", "all") if group.startswith("a") else ("fp16_acc32", "off")
+def load(root, group, case, config):
+    def expected(key):
+        mode = config[key]
+        return mode[group[0]] if isinstance(mode, dict) else mode
+
+    math, scope = expected("codec_math"), expected("decoder_tf32_scope")
     rows = []
     file = root / f"{case}-{group}" / f"cuda-{case}.jsonl"
     for line in file.read_text(encoding="utf-8-sig").splitlines():
@@ -25,8 +29,14 @@ def load(root, group, case):
 
 
 def summarize(root):
-    for case, durations in (("long", [60]), ("short", range(1, 6)), ("standard", [1, 2, 5, 10, 20, 30, 45, 60])):
-        groups = {g: load(root, g, case) for g in ("a1", "b1", "b2", "a2")}
+    config = json.loads((root / "config.json").read_text(encoding="utf-8-sig"))
+    schedules = {"long": [60], "short": range(1, 6), "standard": [1, 2, 5, 10, 20, 30, 45, 60], "15": [15]}
+    assert set(config["cases"]) <= schedules.keys()
+    for case, durations in schedules.items():
+        if case not in config["cases"]:
+            continue
+        warmup = config["short_warmup_cycles"] if case == "short" else config["warmup"]
+        groups = {g: load(root, g, case, config) for g in ("a1", "b1", "b2", "a2")}
         for sec in durations:
             seeds = None
             for version in ("a", "b"):
@@ -34,7 +44,7 @@ def summarize(root):
                 for g in (version + "1", version + "2"):
                     rows = [r for r in groups[g] if r["seconds"] == sec]
                     run = [r for r in rows if not r["warmup"]]
-                    assert len(run) == 5 and len(rows) == (9 if case == "short" else 7)
+                    assert len(run) == config["runs"] and len(rows) == warmup + len(run)
                     current = [r["last"]["seed"] for r in run]
                     assert seeds is None or seeds == current
                     seeds = current

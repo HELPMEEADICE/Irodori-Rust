@@ -22,10 +22,11 @@ const H: usize = 3680;
 const D: usize = 1280;
 
 #[test]
-#[ignore = "requires CUDA SM120 and NVRTC"]
+#[ignore = "requires CUDA SM89 or SM120 and NVRTC"]
 fn swiglu_before_down_projection() -> Result<()> {
     let ctx = CudaContext::new(0)?;
-    if ctx.compute_capability()? != (12, 0) {
+    let cc = ctx.compute_capability()?;
+    if !matches!(cc, (8, 9) | (12, 0)) {
         return Ok(());
     }
     unsafe {
@@ -90,9 +91,12 @@ KERNEL reference_silu(unsigned short *out) {
     let g = w1.device_ptr(&s).0;
     let u = w3.device_ptr(&s).0;
 
-    for m in [1500usize, 4500] {
+    for m in [1500usize, 3000, 4500] {
+        if m == 3000 && cc != (8, 9) {
+            continue;
+        }
         let x = input(m * D, 1. / 2147483648.)?;
-        let out = s.alloc_zeros::<u16>(m * H)?;
+        let out = s.alloc_zeros::<u16>((m + 128) * H)?;
         let up = s.alloc_zeros::<u16>(m * H)?;
         let xp = x.device_ptr(&s).0;
         let yp = out.device_ptr(&s).0;
@@ -140,39 +144,63 @@ KERNEL reference_silu(unsigned short *out) {
                 })?;
         }
         let reference = s.clone_dtoh(&out)?;
-        // Overwrite all reference values before checking the M and N tails.
-        gemm(g, yp)?;
-        let kernel = module.load_function("dual_swiglu")?;
-        let cfg = LaunchConfig {
-            grid_dim: (58, m.div_ceil(128) as u32, 1),
-            block_dim: (128, 1, 1),
-            shared_mem_bytes: 0,
+        let mut graphs = Vec::new();
+        let candidate = match (cc, m) {
+            ((8, 9), 1500) => Some("ada_single_swiglu"),
+            ((8, 9), 3000) => Some("ada_dual_swiglu"),
+            _ => None,
         };
-        let launch = || -> Result<()> {
-            unsafe {
-                let mut call = s.launch_builder(&kernel);
-                call.arg(&yp).arg(&xp).arg(&g);
-                call.arg(&u).arg(&(m as u32)).arg(&lut).launch(cfg)?;
+        for name in std::iter::once("dual_swiglu").chain(candidate) {
+            // Overwrite the previous result before testing every eager launch.
+            gemm(g, yp)?;
+            let kernel = module.load_function(name)?;
+            let cfg = LaunchConfig {
+                grid_dim: (58, m.div_ceil(128) as u32, 1),
+                block_dim: (128, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let launch = || -> Result<()> {
+                unsafe {
+                    let mut call = s.launch_builder(&kernel);
+                    call.arg(&yp).arg(&xp).arg(&g);
+                    call.arg(&u).arg(&(m as u32)).arg(&lut).launch(cfg)?;
+                }
+                Ok(())
+            };
+            launch()?;
+            let actual = s.clone_dtoh(&out)?;
+            if let Some(i) = actual.iter().zip(&reference).position(|(a, b)| a != b) {
+                anyhow::bail!(
+                    "{name} M={m}, row={} col={}, BF16 {:04x} != {:04x}",
+                    i / H,
+                    i % H,
+                    actual[i],
+                    reference[i]
+                );
             }
-            Ok(())
-        };
-        launch()?;
-        let actual = s.clone_dtoh(&out)?;
-        if let Some(i) = actual.iter().zip(&reference).position(|(a, b)| a != b) {
-            anyhow::bail!(
-                "M={m}, row={} col={}, BF16 {:04x} != {:04x}",
-                i / H,
-                i % H,
-                actual[i],
-                reference[i]
-            );
+            gemm(u, yp)?;
+            s.begin_capture(CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
+            launch()?;
+            let graph = s.end_capture(CUgraphInstantiate_flags(0))?.unwrap();
+            graph.launch()?;
+            assert!(s.clone_dtoh(&out)? == reference, "{name} graph M={m}");
+            graphs.push((name, graph));
         }
-        gemm(u, yp)?;
-        s.begin_capture(CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
-        launch()?;
-        let graph = s.end_capture(CUgraphInstantiate_flags(0))?.unwrap();
-        graph.launch()?;
-        assert!(s.clone_dtoh(&out)? == reference, "SwiGLU graph M={m}");
+        if candidate.is_some() && std::env::var("IRO_CUDA_PROFILE").as_deref() == Ok("1") {
+            for round in 0..44 {
+                for j in 0..2 {
+                    let (name, graph) = &graphs[(round + j) % 2];
+                    s.synchronize()?;
+                    let start = std::time::Instant::now();
+                    for _ in 0..64 {
+                        graph.launch()?;
+                    }
+                    s.synchronize()?;
+                    let us = start.elapsed().as_secs_f64() * 1e6 / 64.;
+                    eprintln!("SWIGLU_US,{name},{m},{round},{us:.3}");
+                }
+            }
+        }
     }
     Ok(())
 }

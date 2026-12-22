@@ -1,5 +1,13 @@
 # 开发进度
 
+## SM89 双路 SwiGLU（2026-12-22）
+
+c4169e9 为已验证的 RTX 4080 SUPER RF 路径加入 3000 和 1500 行边块调度。可设 IRO_CUDA_SM89_SWIGLU_EDGES=0 恢复原内核。以 6a2b94e 为对照，生产图诊断中 3000 行累计 83.341 → 79.292 ms，两种尺寸合计 126.010 → 121.005 ms。正式 long 正反两轮每版共 40 个热请求，采样中位数 406.998 → 400.652 ms，端到端 551.007 → 543.950 ms。最快 536.453 ms，未达到 500 ms。BF16、fp16_acc32/off、40 步、48 kHz。23 项同噪声复验通过。见[分形状诊断](PROFILING.md)、[微测](OPTIMIZATION.md)、[交叉实测](PERFORMANCE.md)和[数值复验](NUMERICAL_VALIDATION.md)。
+
+## RTX 4080 SUPER 长句采样（2026-12-22）
+
+6a2b94e 调整 1500 和 3000 行联合 QKV 及下投影的网格顺序。范围限第四轮验证的设备和 RF 路径，可用 IRO_CUDA_SM89_PANELS=0 恢复。固定解锁后的 ad8c251 与候选，BF16、40 步、48 kHz、fp16_acc32/off。long 正向每版 10 次总计中位数 545.452 → 545.317 ms，反向每版 30 次 553.053 → 549.937 ms。未达到 500 ms。23 组同噪声、4149 个检查点、回收和接缝通过。见[生产图热点](PROFILING.md)、[交叉测量](PERFORMANCE.md)和[验收](NUMERICAL_VALIDATION.md)。后续优先检查 3000 行双路 SwiGLU，避免重复已测的循环展开及网格分组。
+
 ## RTX 4080 SUPER 解码优化（2026-12-22）
 
 从 c121d27 在本地 codex/sm89-decoder-fp16 开发。b0857a0 增加显式 FP16_ACC32，8636fa1 扩展数值回放，ad8c251 在 BF16 主模型、SM89 RTX 4080 SUPER、cuBLASLt 130501 且布局检查通过时默认选择 fp16_acc32/off。编码器精度不变。高速采样仍需 IRO_CUDA_SM89_RF=1，独立包使用 start-cuda-sm89.cmd。显式 --decoder-math tf32 和 --decoder-math fp32 可切回对照。

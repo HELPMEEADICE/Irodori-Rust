@@ -13,6 +13,8 @@
 
 诊断开关仅在启动前设置。以下选项取 0 可逐项排除候选。未单独验证的开关组合不可作为正式成绩。
 
+- `IRO_CUDA_SM89_SWIGLU_EDGES=0` 恢复原双路 SwiGLU。默认在上述第四轮设备上为 3000、1500 行使用较小的尾块，4500 行仍走原内核。保持两路投影及 SiLU 的 BF16 舍入位置。与 `IRO_CUDA_SM89_PANELS` 独立，关闭 `IRO_CUDA_SM89_M3` 会同时排除 3000 行路径。
+- `IRO_CUDA_SM89_PANELS=0` 可在上述第四轮设备上恢复原网格。默认对 1500、3000 行长 QKV 和 MLP 下投影按权重面板遍历，未改变权重布局或工作区。见[两轮计时](../../PERFORMANCE.md)。
 - `IRO_CUDA_SM89_M3` 控制 3000 行长投影和首层共享，`IRO_CUDA_SM89_RESIDUAL96` 控制 1500 行的 96 行残差投影。
 - `IRO_CUDA_SM89_K8` 控制合格长形状的成对 K8 乘加，`IRO_CUDA_SM89_MID_MATRIX` 控制中等序列矩阵注意力。
 - `IRO_CUDA_SM89_PROJECTIONS` 控制本机校准的投影调度，`IRO_CUDA_SM89_UP` 单独控制零工作区上投影。
